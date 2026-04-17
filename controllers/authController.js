@@ -384,6 +384,11 @@ exports.googleLogin = asyncHandler(async (req, res) => {
     });
     await userAuth.save();
 
+    let safePicture = picture;
+    if (picture && picture.includes("profile/picture/0")) {
+      safePicture = null; // Set to null so the app uses the default fallback
+    }
+
     userProfile = new UserProfile({
       userId: userAuth._id,
       fullName: name,
