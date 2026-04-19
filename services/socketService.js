@@ -18,7 +18,7 @@ const disconnectTimers = new Map();
 // ✅ COST SAFEGUARD TIMERS
 const activeCallTimers = new Map();
 const MAX_RING_TIME = 60 * 1000; // 60 Seconds
-const MAX_CALL_DURATION = 45 * 60 * 1000; // 45 Minutes
+const MAX_CALL_DURATION = 45 * 60 * 1000; // 45 Minutes (Kept as fallback/reference if needed elsewhere)
 
 const addSocketToUser = async (userId, socketId) => {
   if (redisClient && redisClient.isOpen) {
@@ -332,6 +332,9 @@ const initializeSocket = async (server) => {
       },
     );
 
+    // ==========================================
+    // --- CALL HEARTBEAT & STUCK CALL FIX ---
+    // ==========================================
     socket.on("answer_call", async ({ targetUserId, channelName }) => {
       try {
         await CallLog.findOneAndUpdate(
@@ -347,27 +350,55 @@ const initializeSocket = async (server) => {
       const callData = activeCallTimers.get(channelName);
       if (callData) clearTimeout(callData.timer);
 
-      const ongoingTimer = setTimeout(async () => {
+      // ✅ Start the strict 25-second heartbeat timer
+      const heartbeatTimer = setTimeout(async () => {
         logger.warn(
-          `Max call duration reached for ${channelName}. Force terminating.`,
+          `Missed heartbeat for ${channelName}. Force terminating stuck call.`,
         );
 
         io.to(targetUserId)
           .to(userId)
-          .emit("call_ended", { channelName, reason: "Max Duration Reached" });
+          .emit("call_ended", { channelName, reason: "Connection Lost" });
 
         await CallLog.updateOne(
           { channelName: channelName, status: "ongoing" },
           { status: "ended", endTime: new Date() },
         );
         activeCallTimers.delete(channelName);
-      }, MAX_CALL_DURATION);
+      }, 25000);
 
       activeCallTimers.set(channelName, {
-        timer: ongoingTimer,
+        timer: heartbeatTimer,
         caller: userId,
         receiver: targetUserId,
       });
+    });
+
+    // ✅ New Heartbeat Listener from Mobile Client
+    socket.on("call_heartbeat", ({ channelName }) => {
+      const callData = activeCallTimers.get(channelName);
+
+      if (callData) {
+        clearTimeout(callData.timer);
+
+        // Reset the strict 25-second countdown
+        const newTimer = setTimeout(async () => {
+          logger.warn(
+            `Missed heartbeat for ${channelName}. Force terminating stuck call.`,
+          );
+          io.to(callData.receiver)
+            .to(callData.caller)
+            .emit("call_ended", { channelName, reason: "Connection Lost" });
+
+          await CallLog.updateOne(
+            { channelName: channelName, status: "ongoing" },
+            { status: "ended", endTime: new Date() },
+          );
+          activeCallTimers.delete(channelName);
+        }, 25000);
+
+        callData.timer = newTimer;
+      }
     });
 
     socket.on("end_call", async ({ targetUserId, channelName }) => {
