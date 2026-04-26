@@ -207,32 +207,40 @@ exports.register = asyncHandler(async (req, res) => {
     await session.commitTransaction();
     session.endSession();
 
-    await sendEmailViaGmailAPI(
-      email,
-      fullName,
-      "Welcome to ASCON Alumni Connect! 🚀",
-      `
-      <div style="font-family: Arial, sans-serif; color: #333;">
-        <div style="background-color: #0F3621; padding: 20px; text-align: center;">
-          <h2 style="color: #fff; margin: 0;">Welcome to ASCON Connect</h2>
+    // ✅ FIX: Isolate the email so a failure doesn't break the registration
+    try {
+      await sendEmailViaGmailAPI(
+        email,
+        fullName,
+        "Welcome to ASCON Alumni Connect! 🚀",
+        `
+        <div style="font-family: Arial, sans-serif; color: #333;">
+          <div style="background-color: #0F3621; padding: 20px; text-align: center;">
+            <h2 style="color: #fff; margin: 0;">Welcome to ASCON Connect</h2>
+          </div>
+          <div style="padding: 20px; border: 1px solid #ddd; border-top: none;">
+            <h3>Hello ${fullName},</h3>
+            <p>We are thrilled to have you join the ASCON Alumni Network!</p>
+            <p>With this platform, you can:</p>
+            <ul>
+              <li>Reconnect with your class set.</li>
+              <li>Find mentors and professional opportunities.</li>
+              <li>Stay updated with ASCON events and news.</li>
+            </ul>
+            <p>To get the best experience, please take a moment to <strong>complete your profile</strong>.</p>
+            <br/>
+            <p>Warm Regards,<br/><strong>The ASCON Alumni Team</strong></p>
+          </div>
         </div>
-        <div style="padding: 20px; border: 1px solid #ddd; border-top: none;">
-          <h3>Hello ${fullName},</h3>
-          <p>We are thrilled to have you join the ASCON Alumni Network!</p>
-          <p>With this platform, you can:</p>
-          <ul>
-            <li>Reconnect with your class set.</li>
-            <li>Find mentors and professional opportunities.</li>
-            <li>Stay updated with ASCON events and news.</li>
-          </ul>
-          <p>To get the best experience, please take a moment to <strong>complete your profile</strong>.</p>
-          <br/>
-          <p>Warm Regards,<br/><strong>The ASCON Alumni Team</strong></p>
-        </div>
-      </div>
-      `,
-    );
+        `,
+      );
+    } catch (emailError) {
+      console.error(
+        "⚠️ Non-fatal: Welcome email failed to send, but user was registered.",
+      );
+    }
 
+    // ✅ Fire the peer notification in the background
     notifyPeersOfNewUser(newUserProfile).catch((e) => console.error(e));
 
     try {
@@ -426,12 +434,17 @@ exports.googleLogin = asyncHandler(async (req, res) => {
 
     if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
 
-    await sendEmailViaGmailAPI(
-      email,
-      name,
-      "Welcome to ASCON Alumni Connect! 🚀",
-      `<p>Welcome to the platform, ${name}!</p>`,
-    );
+    // ✅ FIX: Isolate the email here as well
+    try {
+      await sendEmailViaGmailAPI(
+        email,
+        name,
+        "Welcome to ASCON Alumni Connect! 🚀",
+        `<p>Welcome to the platform, ${name}!</p>`,
+      );
+    } catch (emailError) {
+      console.error("⚠️ Non-fatal: Google OAuth Welcome email failed to send.");
+    }
   } else {
     userProfile = await UserProfile.findOne({ userId: userAuth._id });
     userSettings = await UserSettings.findOne({ userId: userAuth._id });
