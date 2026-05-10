@@ -41,10 +41,10 @@ mailClient.setCredentials({
 // --------------------------------------------------------------------------
 const sendEmailViaGmailAPI = async (toEmail, toName, subject, htmlContent) => {
   if (!process.env.MAILER_REFRESH_TOKEN) {
-    const errorMsg = "Email Service Not Configured: MAILER_REFRESH_TOKEN is missing.";
+    const errorMsg =
+      "Email Service Not Configured: MAILER_REFRESH_TOKEN is missing.";
     console.warn(`⚠️ ${errorMsg}`);
-    // ✅ FIX 1: Throw error so the parent function catches it
-    throw new Error(errorMsg); 
+    throw new Error(errorMsg);
   }
 
   try {
@@ -55,7 +55,6 @@ const sendEmailViaGmailAPI = async (toEmail, toName, subject, htmlContent) => {
       newline: "windows",
     });
 
-    // ✅ FIX 2: Added a fallback email in case EMAIL_USER is missing in .env
     const senderEmail = process.env.EMAIL_USER || "noreply@ascon.org";
 
     const mailOptions = {
@@ -96,29 +95,29 @@ const sendEmailViaGmailAPI = async (toEmail, toName, subject, htmlContent) => {
       "❌ Gmail API Error:",
       error.response ? error.response.data : error.message,
     );
-    // ✅ FIX 3: Re-throw the error so it triggers the catch block in forgotPassword()
-    throw error; 
+    throw error;
   }
 };
 
 // --------------------------------------------------------------------------
 // VALIDATION SCHEMAS
 // --------------------------------------------------------------------------
+// ✅ UPDATED: Added new required fields, removed dateOfBirth and city
 const registerSchema = Joi.object({
   fullName: Joi.string().min(6).required(),
   email: Joi.string().min(6).required().email(),
   password: Joi.string().min(6).required(),
   phoneNumber: Joi.string().required(),
-  programmeTitle: Joi.string().optional().allow(""),
+  programmeTitle: Joi.string().required(),
   yearOfAttendance: Joi.alternatives()
     .try(Joi.string(), Joi.number())
-    .optional()
-    .allow(null, ""),
+    .required(),
   customProgramme: Joi.string().optional().allow(""),
-  city: Joi.string().optional().allow(""),
+  jobTitle: Joi.string().optional().allow(""),
+  organization: Joi.string().optional().allow(""),
+  bio: Joi.string().optional().allow(""),
   googleToken: Joi.string().optional().allow(null, ""),
   fcmToken: Joi.string().optional().allow(null, ""),
-  dateOfBirth: Joi.string().isoDate().optional().allow(null, ""),
 });
 
 const loginSchema = Joi.object({
@@ -150,9 +149,19 @@ exports.register = asyncHandler(async (req, res) => {
   const { error } = registerSchema.validate(req.body);
   if (error) throw new AppError(error.details[0].message, 400);
 
-  // ✅ NORMALIZATION: Force email to lowercase immediately
   const email = req.body.email.toLowerCase().trim();
-  const { fullName, password, phoneNumber, fcmToken, dateOfBirth } = req.body;
+  const {
+    fullName,
+    password,
+    phoneNumber,
+    fcmToken,
+    programmeTitle,
+    yearOfAttendance,
+    customProgramme,
+    jobTitle,
+    organization,
+    bio,
+  } = req.body;
 
   const emailExist = await UserAuth.findOne({ email });
   if (emailExist)
@@ -174,7 +183,7 @@ exports.register = asyncHandler(async (req, res) => {
 
     const newUserAuth = new UserAuth({
       _id: newAuthId,
-      email: email, // Saved securely in lowercase
+      email: email,
       password: hashedPassword,
       isVerified: true,
       provider: "local",
@@ -184,30 +193,30 @@ exports.register = asyncHandler(async (req, res) => {
     });
     const savedAuth = await newUserAuth.save({ session });
 
+    // ✅ UPDATED: Include the new professional/academic details directly
     const newUserProfile = new UserProfile({
       userId: savedAuth._id,
       fullName,
       phoneNumber,
-      programmeTitle: req.body.programmeTitle,
-      yearOfAttendance: req.body.yearOfAttendance,
-      city: req.body.city,
-      dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : undefined,
+      programmeTitle,
+      yearOfAttendance,
+      customProgramme,
+      jobTitle,
+      organization,
+      bio,
     });
     await newUserProfile.save({ session });
 
+    // ✅ UPDATED: Cleaned out deprecated visibility settings
     const newUserSettings = new UserSettings({
       userId: savedAuth._id,
       hasSeenWelcome: false,
-      isEmailVisible: true,
-      isPhoneVisible: false,
-      isBirthdayVisible: true,
     });
     await newUserSettings.save({ session });
 
     await session.commitTransaction();
     session.endSession();
 
-    // ✅ FIX: Isolate the email so a failure doesn't break the registration
     try {
       await sendEmailViaGmailAPI(
         email,
@@ -227,7 +236,6 @@ exports.register = asyncHandler(async (req, res) => {
               <li>Find mentors and professional opportunities.</li>
               <li>Stay updated with ASCON events and news.</li>
             </ul>
-            <p>To get the best experience, please take a moment to <strong>complete your profile</strong>.</p>
             <br/>
             <p>Warm Regards,<br/><strong>The ASCON Alumni Team</strong></p>
           </div>
@@ -240,7 +248,6 @@ exports.register = asyncHandler(async (req, res) => {
       );
     }
 
-    // ✅ Fire the peer notification in the background
     notifyPeersOfNewUser(newUserProfile).catch((e) => console.error(e));
 
     try {
@@ -262,6 +269,7 @@ exports.register = asyncHandler(async (req, res) => {
       { expiresIn: "2h" },
     );
 
+    // ✅ UPDATED: Removed dateOfBirth
     res.status(201).json({
       message: "Registration successful!",
       token: token,
@@ -273,9 +281,7 @@ exports.register = asyncHandler(async (req, res) => {
         alumniId: null,
         hasSeenWelcome: false,
         phoneNumber: newUserProfile.phoneNumber,
-        dateOfBirth: newUserProfile.dateOfBirth
-          ? newUserProfile.dateOfBirth.toISOString()
-          : null,
+        yearOfAttendance: newUserProfile.yearOfAttendance,
       },
     });
   } catch (err) {
@@ -292,7 +298,6 @@ exports.login = asyncHandler(async (req, res) => {
   const { error } = loginSchema.validate(req.body);
   if (error) throw new AppError(error.details[0].message, 400);
 
-  // ✅ NORMALIZATION: Force login email to match DB formatting
   const email = req.body.email.toLowerCase().trim();
   const { password, fcmToken } = req.body;
 
@@ -340,6 +345,7 @@ exports.login = asyncHandler(async (req, res) => {
     });
   }
 
+  // ✅ UPDATED: Removed dateOfBirth
   res.json({
     token,
     refreshToken,
@@ -354,9 +360,6 @@ exports.login = asyncHandler(async (req, res) => {
       alumniId: userProfile.alumniId,
       yearOfAttendance: userProfile.yearOfAttendance,
       phoneNumber: userProfile.phoneNumber,
-      dateOfBirth: userProfile.dateOfBirth
-        ? userProfile.dateOfBirth.toISOString()
-        : null,
     },
   });
 });
@@ -390,7 +393,6 @@ exports.googleLogin = asyncHandler(async (req, res) => {
     picture = response.data.picture;
   }
 
-  // ✅ NORMALIZATION: Even for Google payloads
   const email = rawEmail.toLowerCase().trim();
 
   let userAuth = await UserAuth.findOne({ email });
@@ -434,7 +436,6 @@ exports.googleLogin = asyncHandler(async (req, res) => {
 
     if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
 
-    // ✅ FIX: Isolate the email here as well
     try {
       await sendEmailViaGmailAPI(
         email,
@@ -481,6 +482,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
     });
   }
 
+  // ✅ UPDATED: Removed dateOfBirth
   return res.json({
     token: authToken,
     refreshToken: refreshToken,
@@ -495,9 +497,6 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       alumniId: userProfile.alumniId,
       yearOfAttendance: userProfile.yearOfAttendance,
       phoneNumber: userProfile.phoneNumber,
-      dateOfBirth: userProfile.dateOfBirth
-        ? userProfile.dateOfBirth.toISOString()
-        : null,
     },
   });
 });
@@ -539,7 +538,6 @@ exports.refreshToken = asyncHandler(async (req, res) => {
 exports.forgotPassword = asyncHandler(async (req, res) => {
   if (!req.body.email) throw new AppError("Email is required", 400);
 
-  // ✅ NORMALIZATION: Ensure case-insensitive lookup
   const email = req.body.email.toLowerCase().trim();
 
   const userAuth = await UserAuth.findOne({ email: email });
