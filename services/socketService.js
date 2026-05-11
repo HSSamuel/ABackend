@@ -6,7 +6,6 @@ const mongoose = require("mongoose");
 const admin = require("firebase-admin");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
-const User = require("../models/User");
 const Group = require("../models/Group");
 const Message = require("../models/Message");
 const CallLog = require("../models/CallLog");
@@ -38,7 +37,6 @@ const initializeSocket = async (server) => {
       methods: ["GET", "POST"],
       credentials: true,
     },
-    // ✅ PRESENCE FIX: Tighter ping intervals to detect dead connections faster
     pingTimeout: 30000,
     pingInterval: 10000,
   };
@@ -140,11 +138,9 @@ const initializeSocket = async (server) => {
         const userAuth =
           await UserAuth.findById(targetId).select("lastSeen isOnline");
 
-        // Safety net: If DB says they are offline, trust the DB over a stale socket count
         if (userAuth) {
           lastSeen = userAuth.lastSeen;
           if (!isOnline && userAuth.isOnline) {
-            // Self-heal DB
             userAuth.isOnline = false;
             await userAuth.save();
           }
@@ -197,10 +193,6 @@ const initializeSocket = async (server) => {
       }
     });
 
-    // ==========================================
-    // --- REAL-TIME TYPING INDICATORS ---
-    // ==========================================
-
     socket.on("typing", ({ receiverId, conversationId, groupId }) => {
       if (groupId) {
         socket
@@ -252,10 +244,6 @@ const initializeSocket = async (server) => {
         logger.error("Reaction Error:", error);
       }
     });
-
-    // ==========================================
-    // --- AGORA CALL SIGNALING & DB LOGGING ---
-    // ==========================================
 
     socket.on(
       "initiate_call",
@@ -319,7 +307,8 @@ const initializeSocket = async (server) => {
             });
           }
 
-          const targetUser = await User.findById(targetUserId);
+          // ✅ FIX: Querying UserAuth instead of the old User model!
+          const targetUser = await UserAuth.findById(targetUserId);
           if (
             targetUser &&
             targetUser.fcmTokens &&
@@ -532,10 +521,6 @@ const initializeSocket = async (server) => {
   return io;
 };
 
-// =======================================================================
-// 🚀 PRESENCE FIX: Strict DB writes when users leave
-// =======================================================================
-
 const forceOffline = async (userId) => {
   const lastSeen = new Date();
   await UserAuth.findByIdAndUpdate(userId, { isOnline: false, lastSeen });
@@ -550,7 +535,6 @@ const handleConnection = async (socket, userId) => {
 
   const count = await getSocketCount(userId);
 
-  // If this is their first active socket, announce them to the world
   if (count === 1 || count === 0) {
     await UserAuth.findByIdAndUpdate(userId, { isOnline: true }).catch((e) =>
       logger.error(e),
@@ -560,15 +544,13 @@ const handleConnection = async (socket, userId) => {
 };
 
 const handleDisconnect = async (socket, userId) => {
-  // Give them exactly 3 seconds to reconnect (in case of a network blip)
-  // Otherwise, mark them officially offline in the DB and broadcast it.
   const timer = setTimeout(async () => {
     const count = await getSocketCount(userId);
 
     if (count === 0) {
       await forceOffline(userId);
     }
-  }, 3000); // ✅ REDUCED from 5000 to 3000ms for tighter accuracy
+  }, 3000);
 
   disconnectTimers.set(userId, timer);
 };
