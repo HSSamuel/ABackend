@@ -17,6 +17,8 @@ const validateEnv = () => {
     "MAILER_REFRESH_TOKEN",
     "AGORA_APP_ID",
     "AGORA_APP_CERTIFICATE",
+    "MAILERSEND_API_KEY",
+    "EMAIL_FROM"
   ];
 
   const missing = requiredEnv.filter((env) => !process.env[env]);
