@@ -30,14 +30,24 @@ const mailerSend = new MailerSend({
   apiKey: process.env.MAILERSEND_API_KEY,
 });
 
-const sendEmailViaMailerSend = async (toEmail, toName, subject, htmlContent) => {
+const sendEmailViaMailerSend = async (
+  toEmail,
+  toName,
+  subject,
+  htmlContent,
+) => {
   if (!process.env.MAILERSEND_API_KEY) {
-    console.warn(`⚠️ Email Service Not Configured: MAILERSEND_API_KEY is missing.`);
+    console.warn(
+      `⚠️ Email Service Not Configured: MAILERSEND_API_KEY is missing.`,
+    );
     throw new Error("Email Service Not Configured");
   }
 
   try {
-    const sentFrom = new Sender(process.env.EMAIL_FROM || "alerts@asconalumni.org", "ASCON Alumni");
+    const sentFrom = new Sender(
+      process.env.EMAIL_FROM || "alerts@asconalumni.org",
+      "ASCON Alumni",
+    );
     const recipients = [new Recipient(toEmail, toName)];
 
     const emailParams = new EmailParams()
@@ -45,7 +55,7 @@ const sendEmailViaMailerSend = async (toEmail, toName, subject, htmlContent) => 
       .setTo(recipients)
       .setSubject(subject)
       .setHtml(htmlContent)
-      .setText(htmlContent.replace(/<[^>]*>?/gm, '')); // Basic fallback text
+      .setText(htmlContent.replace(/<[^>]*>?/gm, ""));
 
     const response = await mailerSend.email.send(emailParams);
     return response;
@@ -58,7 +68,6 @@ const sendEmailViaMailerSend = async (toEmail, toName, subject, htmlContent) => 
 // --------------------------------------------------------------------------
 // 2. VALIDATION SCHEMAS
 // --------------------------------------------------------------------------
-// ✅ UPDATED: Removed phoneNumber completely
 const registerSchema = Joi.object({
   fullName: Joi.string().min(6).required(),
   email: Joi.string().min(6).required().email(),
@@ -142,7 +151,9 @@ exports.register = asyncHandler(async (req, res) => {
     });
     const savedAuth = await newUserAuth.save({ session });
 
-    // ✅ UPDATED: Removed phoneNumber
+    // ✅ ADDED: Safely grab the Cloudinary URL from Multer (if an image was uploaded)
+    const profilePicUrl = req.file ? req.file.path : "";
+
     const newUserProfile = new UserProfile({
       userId: savedAuth._id,
       fullName,
@@ -152,6 +163,7 @@ exports.register = asyncHandler(async (req, res) => {
       jobTitle,
       organization,
       bio,
+      profilePicture: profilePicUrl, // ✅ Inject URL into profile
       alumniId: generatedAlumniId,
     });
     await newUserProfile.save({ session });
@@ -205,6 +217,7 @@ exports.register = asyncHandler(async (req, res) => {
         hasSeenWelcome: false,
         yearOfAttendance: newUserProfile.yearOfAttendance,
         alumniId: generatedAlumniId,
+        profilePicture: newUserProfile.profilePicture,
       },
     });
   } catch (err) {
@@ -262,7 +275,6 @@ exports.login = asyncHandler(async (req, res) => {
     });
   }
 
-  // ✅ UPDATED: Removed phoneNumber from response
   res.json({
     token,
     refreshToken,
@@ -394,7 +406,6 @@ exports.googleLogin = asyncHandler(async (req, res) => {
     });
   }
 
-  // ✅ UPDATED: Removed phoneNumber
   return res.json({
     token: authToken,
     refreshToken: refreshToken,
@@ -500,7 +511,7 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   userAuth.password = hashedPassword;
   userAuth.resetPasswordToken = undefined;
   userAuth.resetPasswordExpires = undefined;
-  userAuth.refreshTokens = []; // Log out from all devices
+  userAuth.refreshTokens = [];
 
   await userAuth.save();
   res.json({ message: "Password updated successfully! Please login." });
