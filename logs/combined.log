@@ -387,3 +387,66 @@
 {"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-19 04:54:29"}
 {"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-19 04:54:29"}
 {"code":8000,"codeName":"AtlasError","connectionGeneration":0,"errorLabelSet":{},"errorResponse":{"code":8000,"codeName":"AtlasError","errmsg":"bad auth : authentication failed","ok":0},"level":"error","message":"❌ Database Connection Failed: bad auth : authentication failed","ok":0,"stack":"MongoServerError: bad auth : authentication failed\n    at Connection.sendCommand (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\connection.js:320:27)\n    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)\n    at async Connection.command (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\connection.js:344:26)\n    at async continueScramConversation (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\auth\\scram.js:131:15)\n    at async executeScram (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\auth\\scram.js:80:5)\n    at async ScramSHA1.auth (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\auth\\scram.js:39:16)\n    at async performInitialHandshake (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\connect.js:110:13)\n    at async connect (C:\\Users\\SAMUEL\\Desktop\\ASCON Alumni\\backend\\node_modules\\mongodb\\lib\\cmap\\connect.js:28:9)","timestamp":"2026-06-19 04:54:32"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-19 05:27:42"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-06-19 05:27:42"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-19 05:27:43"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-19 05:27:43"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-06-19 05:27:46"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-06-19 05:27:46"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:29:40"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-06-20 00:29:40"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-20 00:29:41"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-20 00:29:42"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-06-20 00:29:45"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-06-20 00:29:45"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:41:03"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:41:20"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:41:31"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:42:02"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:42:21"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:43:11"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:47:15"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:49:05"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:49:23"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:51:19"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:51:27"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:52:11"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:56:20"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:57:14"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:58:06"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 00:58:23"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:00:28"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:00:50"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:01:09"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:01:26"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:01:42"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:02:43"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:02:56"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:03:32"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:04:26"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:05:12"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:05:31"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:05:39"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:05:50"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:06:03"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:06:58"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:23:06"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-06-20 01:23:06"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-20 01:23:07"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-20 01:23:07"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-06-20 01:23:11"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-06-20 01:23:12"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:25:01"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-06-20 01:25:01"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-20 01:25:02"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-20 01:25:02"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-06-20 01:25:04"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-06-20 01:25:04"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:25:53"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-06-20 01:26:06"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-06-20 01:26:06"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-06-20 01:26:07"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-06-20 01:26:07"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-06-20 01:26:10"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-06-20 01:26:10"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-06-20 01:27:29"}
