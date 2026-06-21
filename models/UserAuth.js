@@ -32,11 +32,11 @@ const userAuthSchema = new mongoose.Schema(
 );
 
 // =========================================================================
-// ✅ ADDED: Pre-Save Hook to globally enforce the Array Cap Limits
-// This guarantees arrays will never exceed 5 elements, even if manipulated
-// directly via .push() and .save() elsewhere in the application.
+// ✅ FIX: Removed the 'next' parameter.
+// This prevents Mongoose from incorrectly binding the transaction { session }
+// options to 'next', totally eliminating the "next is not a function" error.
 // =========================================================================
-userAuthSchema.pre("save", function (next) {
+userAuthSchema.pre("save", function () {
   const MAX_TOKENS = 5;
 
   // Cap fcmTokens: The authController unshifts to position 0,
@@ -50,8 +50,6 @@ userAuthSchema.pre("save", function (next) {
   if (this.refreshTokens && this.refreshTokens.length > MAX_TOKENS) {
     this.refreshTokens = this.refreshTokens.slice(-MAX_TOKENS);
   }
-
-  next();
 });
 
 module.exports = mongoose.model("UserAuth", userAuthSchema);
