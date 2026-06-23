@@ -147,7 +147,17 @@ router.get("/", verifyToken, async (req, res) => {
               },
             },
             { $limit: 5 }, // Only pull up to 5 to populate UI ("Name and 4 others")
-            { $project: { fullName: 1, profilePicture: 1 } },
+            // ✅ FIX: Included `userId` and `_id` so clicking works perfectly
+            {
+              $project: {
+                _id: "$userId",
+                userId: 1,
+                fullName: 1,
+                profilePicture: 1,
+                jobTitle: 1,
+                organization: 1,
+              },
+            },
           ],
           as: "mutualConnections",
         },
@@ -173,7 +183,7 @@ router.get("/", verifyToken, async (req, res) => {
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
           isOpenToMentorship: "$settings.isOpenToMentorship",
-          mutualConnections: 1, // Expose the array to the mobile app
+          mutualConnections: 1,
         },
       },
     ]);
@@ -319,7 +329,17 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
               },
             },
             { $limit: 5 },
-            { $project: { fullName: 1, profilePicture: 1 } },
+            // ✅ FIX: Included `userId` and `_id` here as well
+            {
+              $project: {
+                _id: "$userId",
+                userId: 1,
+                fullName: 1,
+                profilePicture: 1,
+                jobTitle: 1,
+                organization: 1,
+              },
+            },
           ],
           as: "mutualConnections",
         },
@@ -341,7 +361,7 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
           lastSeen: "$auth.lastSeen",
           isOpenToMentorship: "$settings.isOpenToMentorship",
           matchScore: 1,
-          mutualConnections: 1, // Expose the array to the mobile app
+          mutualConnections: 1,
         },
       },
     ]);
