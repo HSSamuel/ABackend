@@ -104,7 +104,6 @@ const sendBroadcastNotification = async (title, body, data = {}) => {
 
 const sendPersonalNotification = async (userId, title, body, data = {}) => {
   try {
-    // ✅ FIX: Ensure call_ended and call_rejected are processed as silent data calls
     const isCall =
       data.type === "call_offer" ||
       data.type === "video_call" ||
@@ -159,9 +158,17 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
         priority: "high",
       };
 
+      // ✅ FIX: Required headers to wake iOS up in the background properly
       message.apns = {
-        headers: { "apns-priority": "10" },
-        payload: { aps: { "content-available": 1 } },
+        headers: {
+          "apns-priority": "10",
+          "apns-push-type": "background",
+        },
+        payload: {
+          aps: {
+            "content-available": 1,
+          },
+        },
       };
     } else {
       message.notification = {
