@@ -111,6 +111,9 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
       data.type === "call_ended" ||
       data.type === "call_rejected";
 
+    // ✅ NEW: Detect if this is a chat message to route it as a data-only message
+    const isChat = data.type === "chat_message";
+
     const extractedSenderId = data.senderId || data.id || null;
     const extractedProfilePic = data.profilePicture || "";
 
@@ -158,19 +161,36 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
         priority: "high",
       };
 
-      // ✅ FIX: Required headers to wake iOS up in the background properly
       message.apns = {
-        headers: {
-          "apns-priority": "10",
-          "apns-push-type": "background",
-        },
+        headers: { "apns-priority": "10" },
+        payload: { aps: { "content-available": 1 } },
+      };
+    } else if (isChat) {
+      // ✅ NEW: Chat-specific data-only payload for rich Flutter local notifications (Avatars & Reply)
+      const safeStringifiedData = {};
+      for (const [key, value] of Object.entries(data)) {
+        safeStringifiedData[key] =
+          typeof value === "object" ? JSON.stringify(value) : String(value);
+      }
+
+      message.data = {
+        title: title || "New Message",
+        body: body || "",
+        ...safeStringifiedData,
+        click_action: "FLUTTER_NOTIFICATION_CLICK",
+      };
+
+      message.android = { priority: "high" };
+      message.apns = {
         payload: {
           aps: {
             "content-available": 1,
+            category: "CHAT_REPLY", // Triggers iOS native text input capability
           },
         },
       };
     } else {
+      // Standard notifications
       message.notification = {
         title: title || "New Notification",
         body: body || "You have a new message",
