@@ -260,9 +260,9 @@ const initializeSocket = async (server) => {
       }
     });
 
-    // ✅ NEW: Receives specific UID names from Flutter and broadcasts them to everyone in the channel
+    // ✅ NEW: Specifically receives UID names from Flutter and broadcasts them to everyone in the channel
     socket.on("call_participant_info", (data) => {
-      socket.broadcast.emit("participant_info", data);
+      socket.to(data.channelName).emit("participant_info", data);
     });
 
     socket.on(
