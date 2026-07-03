@@ -1,3 +1,4 @@
+// Full file content: backend/utils/notificationHandler.js
 const admin = require("../config/firebase");
 const UserAuth = require("../models/UserAuth");
 const Notification = require("../models/Notification");
@@ -65,18 +66,18 @@ const sendBroadcastNotification = async (
         notification: {
           title,
           body,
-          ...(imageUrl && { image: imageUrl }), // ✅ Add standard FCM image support
+          ...(imageUrl && { image: imageUrl }), 
         },
         android: {
           notification: {
             channelId: "ascon_high_importance",
             priority: "high",
-            ...(imageUrl && { imageUrl: imageUrl }), // ✅ Android specific image flag
+            ...(imageUrl && { imageUrl: imageUrl }), 
           },
         },
         data: {
           ...data,
-          image: imageUrl || "", // ✅ Pass it in the data payload for the Flutter custom handler
+          image: imageUrl || "", 
           click_action: "FLUTTER_NOTIFICATION_CLICK",
         },
         tokens: uniqueTokens,
@@ -125,7 +126,6 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
       data.type === "call_ended" ||
       data.type === "call_rejected";
 
-    // ✅ NEW: Detect if this is a chat message to route it as a data-only message
     const isChat = data.type === "chat_message";
 
     const extractedSenderId = data.senderId || data.id || null;
@@ -180,16 +180,19 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
         payload: { aps: { "content-available": 1 } },
       };
     } else if (isChat) {
-      // ✅ NEW: Chat-specific data-only payload for rich Flutter local notifications (Avatars & Reply)
       const safeStringifiedData = {};
       for (const [key, value] of Object.entries(data)) {
         safeStringifiedData[key] =
           typeof value === "object" ? JSON.stringify(value) : String(value);
       }
 
-      message.data = {
+      // ✅ FIX: Added notification block for chat messages
+      message.notification = {
         title: title || "New Message",
         body: body || "",
+      };
+
+      message.data = {
         ...safeStringifiedData,
         click_action: "FLUTTER_NOTIFICATION_CLICK",
       };
@@ -199,12 +202,11 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
         payload: {
           aps: {
             "content-available": 1,
-            category: "CHAT_REPLY", // Triggers iOS native text input capability
+            category: "CHAT_REPLY", 
           },
         },
       };
     } else {
-      // Standard notifications
       message.notification = {
         title: title || "New Notification",
         body: body || "You have a new message",
