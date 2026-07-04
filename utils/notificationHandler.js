@@ -1,4 +1,4 @@
-// Full file content: backend/utils/notificationHandler.js
+// backend/utils/notificationHandler.js
 const admin = require("../config/firebase");
 const UserAuth = require("../models/UserAuth");
 const Notification = require("../models/Notification");
@@ -66,7 +66,7 @@ const sendBroadcastNotification = async (
         notification: {
           title,
           body,
-          ...(imageUrl && { image: imageUrl }), 
+          ...(imageUrl && { image: imageUrl }),
         },
         android: {
           notification: {
@@ -186,13 +186,12 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
           typeof value === "object" ? JSON.stringify(value) : String(value);
       }
 
-      // ✅ FIX: Added notification block for chat messages
-      message.notification = {
+      // ✅ FIX 6 & 3: Removed `message.notification` here.
+      // This forces the OS to stay quiet and passes the raw data payload directly
+      // to Flutter's _firebaseMessagingBackgroundHandler to build the rich UI.
+      message.data = {
         title: title || "New Message",
         body: body || "",
-      };
-
-      message.data = {
         ...safeStringifiedData,
         click_action: "FLUTTER_NOTIFICATION_CLICK",
       };
