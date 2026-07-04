@@ -44,4 +44,20 @@ router.post("/reset-password", resetPassword);
 // ==========================================
 router.post("/logout", verifyToken, logout);
 
+// ==========================================
+// 🔓 APP VERSION CONFIGURATION (Public)
+// ==========================================
+router.get("/app-version", (req, res) => {
+  res.json({
+    success: true,
+    data: {
+      latestVersion: "2.1.0",
+      // Any app version strictly lower than this will be blocked
+      minRequiredVersion: "2.0.0", 
+      // Replace with your actual Google Play Store URL
+      playStoreUrl: "https://play.google.com/store/apps/details?id=com.ascon.app" 
+    }
+  });
+});
+
 module.exports = router;
