@@ -99,12 +99,22 @@ const runWeeklySmartMatch = () => {
               title: title,
               body: body,
             },
+            // ✅ FIX: Added android priority config
+            android: {
+              priority: "high",
+              notification: {
+                channelId: "ascon_high_importance",
+              }
+            },
             data: {
               type: "new_match",
               route: "alumni_detail", // Triggers frontend routing
               profileId: match._id.toString(),
               userId: match.userId.toString(),
               fullName: match.fullName,
+              // ✅ FIX: Added profile picture payload so the notification edge can display it!
+              image: match.profilePicture || "",
+              profilePicture: match.profilePicture || "",
             },
             tokens: authUser.fcmTokens,
           };

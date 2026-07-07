@@ -260,7 +260,6 @@ const initializeSocket = async (server) => {
       }
     });
 
-    // ✅ NEW: Specifically receives UID names from Flutter and broadcasts them to everyone in the channel
     socket.on("call_participant_info", (data) => {
       socket.to(data.channelName).emit("participant_info", data);
     });
@@ -379,10 +378,16 @@ const initializeSocket = async (server) => {
             .to(userId)
             .emit("call_ended", { channelName, reason: "No Answer" });
 
-          await CallLog.updateOne(
+          // ✅ INJECTION UPDATE: Send enriched payload on ring timeout
+          const updatedLog = await CallLog.findOneAndUpdate(
             { channelName: channelName, status: "initiated" },
             { status: "missed", endTime: new Date() },
-          );
+            { new: true },
+          ).lean();
+
+          if (updatedLog) {
+            _emitEnrichedCallLog(io, socket, updatedLog, userId, targetUserId);
+          }
           activeCallTimers.delete(callKey);
 
           sendPersonalNotification(targetUserId, "", "", {
@@ -426,10 +431,16 @@ const initializeSocket = async (server) => {
           .to(userId)
           .emit("call_ended", { channelName, reason: "Connection Lost" });
 
-        await CallLog.updateOne(
+        // ✅ INJECTION UPDATE: Send enriched payload on heartbeat loss
+        const updatedLog = await CallLog.findOneAndUpdate(
           { channelName: channelName, status: "ongoing" },
           { status: "ended", endTime: new Date() },
-        );
+          { new: true },
+        ).lean();
+
+        if (updatedLog) {
+          _emitEnrichedCallLog(io, socket, updatedLog, targetUserId, userId);
+        }
         activeCallTimers.delete(callKey);
       }, 60000);
 
@@ -457,10 +468,22 @@ const initializeSocket = async (server) => {
               .to(callData.caller)
               .emit("call_ended", { channelName, reason: "Connection Lost" });
 
-            await CallLog.updateOne(
+            // ✅ INJECTION UPDATE
+            const updatedLog = await CallLog.findOneAndUpdate(
               { channelName: channelName, status: "ongoing" },
               { status: "ended", endTime: new Date() },
-            );
+              { new: true },
+            ).lean();
+
+            if (updatedLog) {
+              _emitEnrichedCallLog(
+                io,
+                null,
+                updatedLog,
+                callData.caller,
+                callData.receiver,
+              );
+            }
             activeCallTimers.delete(key);
           }, 60000);
 
@@ -497,13 +520,22 @@ const initializeSocket = async (server) => {
             finalStatus = "ended";
           }
 
-          await CallLog.updateOne(
-            { _id: log._id },
+          // ✅ INJECTION UPDATE: Update DB and instantly query the enriched result
+          const updatedLog = await CallLog.findByIdAndUpdate(
+            log._id,
             { status: finalStatus, endTime: new Date(), duration: duration },
-          );
+            { new: true },
+          ).lean();
 
-          io.to(targetUserId).emit("call_log_generated");
-          socket.emit("call_log_generated");
+          if (updatedLog) {
+            _emitEnrichedCallLog(
+              io,
+              socket,
+              updatedLog,
+              log.caller.toString(),
+              log.receiver.toString(),
+            );
+          }
         }
       } catch (error) {
         logger.error("Error ending CallLog:", error);
@@ -531,10 +563,22 @@ const initializeSocket = async (server) => {
             activeCallTimers.delete(key);
 
             try {
-              await CallLog.updateOne(
+              // ✅ INJECTION UPDATE
+              const updatedLog = await CallLog.findOneAndUpdate(
                 { channelName: data.channelName, status: "initiated" },
                 { status: "declined", endTime: new Date() },
-              );
+                { new: true },
+              ).lean();
+
+              if (updatedLog) {
+                _emitEnrichedCallLog(
+                  io,
+                  socket,
+                  updatedLog,
+                  targetUserId,
+                  userId,
+                );
+              }
 
               sendPersonalNotification(targetUserId, "", "", {
                 type: "call_rejected",
@@ -551,12 +595,70 @@ const initializeSocket = async (server) => {
     });
 
     socket.on("disconnect", async () => {
+      // Clean up zombie socket timers instantly
+      for (const [key, callData] of activeCallTimers.entries()) {
+        if (callData.caller === userId || callData.receiver === userId) {
+          clearTimeout(callData.timer);
+
+          const otherUser =
+            callData.caller === userId ? callData.receiver : callData.caller;
+          io.to(otherUser).emit("call_ended", {
+            channelName: callData.channelName,
+            reason: "Connection Lost",
+          });
+
+          activeCallTimers.delete(key);
+        }
+      }
+
       await handleDisconnect(socket, userId);
     });
   });
 
   return io;
 };
+
+// ✅ HELPER: Pre-enriches the CallLog so the mobile app doesn't have to query the REST API
+async function _emitEnrichedCallLog(io, socket, logDoc, callerId, receiverId) {
+  try {
+    const callerProfile = await UserProfile.findOne({ userId: callerId })
+      .select("fullName profilePicture")
+      .lean();
+    const receiverProfile = await UserProfile.findOne({ userId: receiverId })
+      .select("fullName profilePicture")
+      .lean();
+
+    // 1. Send Payload to Receiver
+    const receiverPayload = {
+      _id: logDoc._id,
+      type: logDoc.status === "missed" ? "missed" : "received",
+      callType: logDoc.callType || "voice",
+      remoteId: callerId,
+      remoteName: callerProfile ? callerProfile.fullName : "Unknown User",
+      remotePic: callerProfile ? callerProfile.profilePicture : "",
+      status: logDoc.status,
+      duration: logDoc.duration,
+      createdAt: logDoc.createdAt,
+    };
+    io.to(receiverId).emit("call_log_generated", { log: receiverPayload });
+
+    // 2. Send Payload to Caller
+    const callerPayload = {
+      _id: logDoc._id,
+      type: "dialed",
+      callType: logDoc.callType || "voice",
+      remoteId: receiverId,
+      remoteName: receiverProfile ? receiverProfile.fullName : "Unknown User",
+      remotePic: receiverProfile ? receiverProfile.profilePicture : "",
+      status: logDoc.status,
+      duration: logDoc.duration,
+      createdAt: logDoc.createdAt,
+    };
+    io.to(callerId).emit("call_log_generated", { log: callerPayload });
+  } catch (e) {
+    logger.error("Emit Enriched Log Error:", e);
+  }
+}
 
 const forceOffline = async (userId) => {
   const lastSeen = new Date();
