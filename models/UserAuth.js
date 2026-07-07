@@ -39,9 +39,10 @@ const userAuthSchema = new mongoose.Schema(
 userAuthSchema.pre("save", function () {
   const MAX_TOKENS = 5;
 
-  // Cap fcmTokens: slice(-MAX_TOKENS) reliably keeps the 5 most recent elements regardless of array orientation
+  // Cap fcmTokens: The authController unshifts to position 0,
+  // so the first 5 elements are the newest ones.
   if (this.fcmTokens && this.fcmTokens.length > MAX_TOKENS) {
-    this.fcmTokens = this.fcmTokens.slice(-MAX_TOKENS);
+    this.fcmTokens = this.fcmTokens.slice(0, MAX_TOKENS);
   }
 
   // Cap refreshTokens: The authController appends to the end,
