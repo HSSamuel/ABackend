@@ -86,8 +86,8 @@ const runWeeklySmartMatch = () => {
         if (topMatchResult.length > 0) {
           const match = topMatchResult[0];
 
-          let title = "New Connection Highlight";
-          let body = `You share a strong professional background with ${match.fullName}. Tap to view their profile.`;
+          let title = "New Connection";
+          let body = `You share a strong professional background with ${match.fullName}.`;
 
           if (match.isOpenToMentorship) {
             title = "Mentorship Opportunity";
@@ -104,7 +104,7 @@ const runWeeklySmartMatch = () => {
               priority: "high",
               notification: {
                 channelId: "ascon_high_importance",
-              }
+              },
             },
             data: {
               type: "new_match",
