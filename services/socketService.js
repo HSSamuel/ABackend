@@ -38,8 +38,10 @@ const initializeSocket = async (server) => {
       methods: ["GET", "POST"],
       credentials: true,
     },
-    pingTimeout: 30000,
-    pingInterval: 10000,
+    // ✅ PRESENCE SYNC UPGRADE: Aggressive Ghost Connection Purging
+    // Pings the client every 5 seconds. If no response in 10 seconds, it kills the socket instantly.
+    pingTimeout: 10000,
+    pingInterval: 5000,
   };
 
   io = new Server(server, ioConfig);
@@ -114,6 +116,19 @@ const initializeSocket = async (server) => {
     }
 
     await handleConnection(socket, userId);
+
+    // ✅ INSTANT PRESENCE LISTENER: Fired when mobile app is minimized to background
+    socket.on("go_offline", async () => {
+      const count = await getSocketCount(userId);
+      if (count <= 1) {
+        await forceOffline(userId);
+      }
+    });
+
+    // ✅ INSTANT PRESENCE LISTENER: Fired when mobile app is resumed
+    socket.on("go_online", async () => {
+      await handleConnection(socket, userId);
+    });
 
     socket.on("join_room", (room) => socket.join(room));
     socket.on("leave_room", (room) => socket.leave(room));
@@ -352,15 +367,18 @@ const initializeSocket = async (server) => {
               .messaging()
               .sendEachForMulticast(message)
               .then(async (response) => {
-                logger.info(`🔔 High-priority call notification sent to ${targetUserId}`);
-                // ✅ Pull dead tokens dynamically to avoid array saturation dead-states
+                logger.info(
+                  `🔔 High-priority call notification sent to ${targetUserId}`,
+                );
                 if (response.failureCount > 0) {
                   const failedTokens = [];
                   response.responses.forEach((resp, idx) => {
                     if (
                       !resp.success &&
-                      (resp.error.code === "messaging/invalid-registration-token" ||
-                        resp.error.code === "messaging/registration-token-not-registered")
+                      (resp.error.code ===
+                        "messaging/invalid-registration-token" ||
+                        resp.error.code ===
+                          "messaging/registration-token-not-registered")
                     ) {
                       failedTokens.push(message.tokens[idx]);
                     }
@@ -394,7 +412,6 @@ const initializeSocket = async (server) => {
             .to(userId)
             .emit("call_ended", { channelName, reason: "No Answer" });
 
-          // ✅ INJECTION UPDATE: Send enriched payload on ring timeout
           const updatedLog = await CallLog.findOneAndUpdate(
             { channelName: channelName, status: "initiated" },
             { status: "missed", endTime: new Date() },
@@ -447,7 +464,6 @@ const initializeSocket = async (server) => {
           .to(userId)
           .emit("call_ended", { channelName, reason: "Connection Lost" });
 
-        // ✅ INJECTION UPDATE: Send enriched payload on heartbeat loss
         const updatedLog = await CallLog.findOneAndUpdate(
           { channelName: channelName, status: "ongoing" },
           { status: "ended", endTime: new Date() },
@@ -484,7 +500,6 @@ const initializeSocket = async (server) => {
               .to(callData.caller)
               .emit("call_ended", { channelName, reason: "Connection Lost" });
 
-            // ✅ INJECTION UPDATE
             const updatedLog = await CallLog.findOneAndUpdate(
               { channelName: channelName, status: "ongoing" },
               { status: "ended", endTime: new Date() },
@@ -536,7 +551,6 @@ const initializeSocket = async (server) => {
             finalStatus = "ended";
           }
 
-          // ✅ INJECTION UPDATE: Update DB and instantly query the enriched result
           const updatedLog = await CallLog.findByIdAndUpdate(
             log._id,
             { status: finalStatus, endTime: new Date(), duration: duration },
@@ -579,7 +593,6 @@ const initializeSocket = async (server) => {
             activeCallTimers.delete(key);
 
             try {
-              // ✅ INJECTION UPDATE
               const updatedLog = await CallLog.findOneAndUpdate(
                 { channelName: data.channelName, status: "initiated" },
                 { status: "declined", endTime: new Date() },
@@ -611,7 +624,6 @@ const initializeSocket = async (server) => {
     });
 
     socket.on("disconnect", async () => {
-      // Clean up zombie socket timers instantly
       for (const [key, callData] of activeCallTimers.entries()) {
         if (callData.caller === userId || callData.receiver === userId) {
           clearTimeout(callData.timer);
@@ -634,7 +646,6 @@ const initializeSocket = async (server) => {
   return io;
 };
 
-// ✅ HELPER: Pre-enriches the CallLog so the mobile app doesn't have to query the REST API
 async function _emitEnrichedCallLog(io, socket, logDoc, callerId, receiverId) {
   try {
     const callerProfile = await UserProfile.findOne({ userId: callerId })
@@ -644,7 +655,6 @@ async function _emitEnrichedCallLog(io, socket, logDoc, callerId, receiverId) {
       .select("fullName profilePicture")
       .lean();
 
-    // 1. Send Payload to Receiver
     const receiverPayload = {
       _id: logDoc._id,
       type: logDoc.status === "missed" ? "missed" : "received",
@@ -658,7 +668,6 @@ async function _emitEnrichedCallLog(io, socket, logDoc, callerId, receiverId) {
     };
     io.to(receiverId).emit("call_log_generated", { log: receiverPayload });
 
-    // 2. Send Payload to Caller
     const callerPayload = {
       _id: logDoc._id,
       type: "dialed",
@@ -679,7 +688,9 @@ async function _emitEnrichedCallLog(io, socket, logDoc, callerId, receiverId) {
 const forceOffline = async (userId) => {
   const lastSeen = new Date();
   await UserAuth.findByIdAndUpdate(userId, { isOnline: false, lastSeen });
-  io.emit("user_status_update", { userId, isOnline: false, lastSeen });
+  if (io) {
+    io.emit("user_status_update", { userId, isOnline: false, lastSeen });
+  }
 };
 
 const handleConnection = async (socket, userId) => {
@@ -694,7 +705,9 @@ const handleConnection = async (socket, userId) => {
     await UserAuth.findByIdAndUpdate(userId, { isOnline: true }).catch((e) =>
       logger.error(e),
     );
-    io.emit("user_status_update", { userId, isOnline: true });
+    if (io) {
+      io.emit("user_status_update", { userId, isOnline: true });
+    }
   }
 };
 
@@ -705,8 +718,7 @@ const handleDisconnect = async (socket, userId) => {
     if (count === 0) {
       await forceOffline(userId);
     }
-
-    // ✅ FIX: Clean up the map to prevent memory leak accumulation over time
+    // Clean up map to prevent memory leaks over time
     disconnectTimers.delete(userId);
   }, 3000);
 
