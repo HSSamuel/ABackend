@@ -641,3 +641,10 @@
 {"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-07-07 16:37:29"}
 {"level":"info","message":"🛑 HTTP server stopped accepting new requests.","timestamp":"2026-07-07 16:37:29"}
 {"level":"info","message":"🛑 Socket.io server closed.","timestamp":"2026-07-07 16:37:29"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-07-07 17:25:01"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-07-07 17:25:01"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-07-07 17:25:01"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-07-07 17:25:03"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-07-07 17:25:09"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-07-07 17:25:10"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-07-07 17:25:13"}

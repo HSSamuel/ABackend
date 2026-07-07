@@ -351,11 +351,31 @@ const initializeSocket = async (server) => {
             admin
               .messaging()
               .sendEachForMulticast(message)
-              .then(() =>
+              .then(async (response) => {
                 logger.info(
                   `🔔 High-priority call notification sent to ${targetUserId}`,
-                ),
-              )
+                );
+                // ✅ Pull dead tokens dynamically to avoid array saturation dead-states
+                if (response.failureCount > 0) {
+                  const failedTokens = [];
+                  response.responses.forEach((resp, idx) => {
+                    if (
+                      !resp.success &&
+                      (resp.error.code ===
+                        "messaging/invalid-registration-token" ||
+                        resp.error.code ===
+                          "messaging/registration-token-not-registered")
+                    ) {
+                      failedTokens.push(message.tokens[idx]);
+                    }
+                  });
+                  if (failedTokens.length > 0) {
+                    await UserAuth.findByIdAndUpdate(targetUserId, {
+                      $pullAll: { fcmTokens: failedTokens },
+                    });
+                  }
+                }
+              })
               .catch((err) => logger.error("FCM Call Send Error:", err));
           }
         } catch (error) {
@@ -689,6 +709,9 @@ const handleDisconnect = async (socket, userId) => {
     if (count === 0) {
       await forceOffline(userId);
     }
+
+    // ✅ FIX: Clean up the map to prevent memory leak accumulation over time
+    disconnectTimers.delete(userId);
   }, 3000);
 
   disconnectTimers.set(userId, timer);
