@@ -40,8 +40,8 @@ const initializeSocket = async (server) => {
     },
     // ✅ PRESENCE SYNC UPGRADE: Aggressive Ghost Connection Purging
     // Pings the client every 5 seconds. If no response in 10 seconds, it kills the socket instantly.
-    pingTimeout: 10000,
-    pingInterval: 5000,
+    pingTimeout: 15000,
+    pingInterval: 10000,
   };
 
   io = new Server(server, ioConfig);
