@@ -12,12 +12,13 @@ router.get("/", verify, async (req, res) => {
 
     const logs = await CallLog.find({
       $or: [{ caller: userId }, { receiver: userId }],
+      // ✅ FIX: Hide logs that this specific user has soft-deleted
+      deletedFor: { $ne: userId },
     })
       .sort({ createdAt: -1 })
-      .limit(50) // Limit to last 50 calls
+      .limit(50)
       .lean();
 
-    // Enrich with current profile data (in case names/pics changed)
     const enrichedLogs = await Promise.all(
       logs.map(async (log) => {
         const isCaller = log.caller.toString() === userId.toString();
@@ -48,7 +49,6 @@ router.get("/", verify, async (req, res) => {
   }
 });
 
-// Helper to map DB status to UI type
 function _determineType(log, isCaller) {
   if (log.status === "missed") return "missed";
   if (log.status === "declined") return isCaller ? "dialed" : "missed";
@@ -61,10 +61,14 @@ function _determineType(log, isCaller) {
 // ==========================================
 router.delete("/:id", verify, async (req, res) => {
   try {
-    await CallLog.findOneAndDelete({
-      _id: req.params.id,
-      $or: [{ caller: req.user._id }, { receiver: req.user._id }],
-    });
+    // ✅ FIX: Use $addToSet to perform a Soft Delete instead of findOneAndDelete
+    await CallLog.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        $or: [{ caller: req.user._id }, { receiver: req.user._id }],
+      },
+      { $addToSet: { deletedFor: req.user._id } },
+    );
     res.json({ success: true, message: "Deleted" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

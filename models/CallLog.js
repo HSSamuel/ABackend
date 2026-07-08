@@ -17,11 +17,10 @@ const callLogSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
-    // ✅ Differentiate between Voice and Video
     callType: {
       type: String,
       enum: ["voice", "video"],
-      default: "voice", // Defaults to voice for backward compatibility
+      default: "voice",
     },
     status: {
       type: String,
@@ -36,6 +35,9 @@ const callLogSchema = new mongoose.Schema(
     callerPic: { type: String },
     receiverName: { type: String },
     receiverPic: { type: String },
+
+    // ✅ NEW: Soft Delete Tracking Array
+    deletedFor: [{ type: mongoose.Schema.Types.ObjectId, ref: "UserAuth" }],
   },
   { timestamps: true },
 );
