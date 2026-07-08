@@ -40,158 +40,186 @@ const storage = new CloudinaryStorage({
     }
 
     return {
-      folder: "chat_uploads",
+      folder: "ascon_chat_files",
       resource_type: resourceType,
       public_id: publicId,
+      format: resourceType === "raw" ? undefined : file.mimetype.split("/")[1],
     };
   },
 });
 const upload = multer({ storage: storage });
 
 // ---------------------------------------------------------
-// 1. GET MY CONVERSATIONS (Updated to hide Soft-Deleted chats)
+// 1. CHECK UNREAD STATUS
+// ---------------------------------------------------------
+router.get("/unread-status", verify, async (req, res) => {
+  try {
+    const conversations = await Conversation.find({
+      participants: req.user._id,
+    }).select("_id");
+    const conversationIds = conversations.map((c) => c._id);
+
+    const unreadCount = await Message.countDocuments({
+      conversationId: { $in: conversationIds },
+      sender: { $ne: req.user._id },
+      isRead: false,
+    });
+
+    res.status(200).json({
+      hasUnread: unreadCount > 0,
+      unreadCount: unreadCount,
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ---------------------------------------------------------
+// 2. GET ALL CONVERSATIONS
 // ---------------------------------------------------------
 router.get("/", verify, async (req, res) => {
   try {
-    const userId = req.user._id;
-
-    // ✅ FIX: Only find conversations where deletedFor does NOT contain the current user
-    const conversations = await Conversation.find({
-      participants: userId,
-      deletedFor: { $ne: userId }
+    const chats = await Conversation.find({
+      participants: { $in: [req.user._id] },
+      lastMessage: { $exists: true, $ne: null, $ne: "" },
     })
-      .sort({ lastMessageAt: -1 })
-      .populate("participants", "email") // Populate basic auth info
-      .populate("lastMessageSender", "email")
+      .populate("groupId", "name icon")
+      .sort({ updatedAt: -1 })
       .lean();
 
-    // Enrich with full profiles
-    const enrichedConversations = await Promise.all(
-      conversations.map(async (conv) => {
-        // Find the unread count for this specific user
-        const unreadCount = await Message.countDocuments({
-          conversationId: conv._id,
-          sender: { $ne: userId },
-          isRead: false,
-          deletedFor: { $ne: userId } // Don't count deleted messages
+    const allParticipantIds = new Set();
+    chats.forEach((chat) =>
+      chat.participants.forEach((pId) => allParticipantIds.add(pId.toString())),
+    );
+
+    const profiles = await UserProfile.find({
+      userId: { $in: Array.from(allParticipantIds) },
+    }).lean();
+
+    const auths = await UserAuth.find({
+      _id: { $in: Array.from(allParticipantIds) },
+    })
+      .select("email")
+      .lean();
+
+    const profileMap = {};
+    const authMap = {};
+
+    profiles.forEach((p) => (profileMap[p.userId.toString()] = p));
+    auths.forEach((a) => (authMap[a._id.toString()] = a));
+
+    const enrichedChats = await Promise.all(
+      chats.map(async (chat) => {
+        if (chat.isGroup && chat.groupId) {
+          chat.groupName = chat.groupId.name;
+          chat.groupIcon = chat.groupId.icon;
+        }
+
+        const enrichedParticipants = chat.participants.map((pId) => {
+          const idStr = pId.toString();
+          const profile = profileMap[idStr];
+          const auth = authMap[idStr];
+
+          let displayName = "Unknown User";
+          if (profile && profile.fullName) displayName = profile.fullName;
+          else if (auth && auth.email) displayName = auth.email.split("@")[0];
+
+          return {
+            _id: idStr,
+            fullName: displayName,
+            profilePicture: profile ? profile.profilePicture : "",
+            jobTitle: profile ? profile.jobTitle : "",
+            exists: !!auth,
+          };
         });
 
-        // Get the latest message status
-        const lastMsgObj = await Message.findOne({
-          conversationId: conv._id,
-          deletedFor: { $ne: userId }
-        })
-          .sort({ createdAt: -1 })
-          .select("status isRead")
-          .lean();
+        const unreadCount = await Message.countDocuments({
+          conversationId: chat._id,
+          sender: { $ne: req.user._id },
+          isRead: false,
+        });
 
-        // Enrich Participants
-        const enrichedParticipants = await Promise.all(
-          conv.participants.map(async (participant) => {
-            const profile = await UserProfile.findOne({
-              userId: participant._id,
-            }).select("fullName profilePicture").lean();
-            
-            const authDoc = await UserAuth.findById(participant._id).select("isOnline").lean();
-
-            return {
-              _id: participant._id,
-              email: participant.email,
-              fullName: profile ? profile.fullName : "Unknown User",
-              profilePicture: profile ? profile.profilePicture : "",
-              isOnline: authDoc ? authDoc.isOnline : false
-            };
-          })
-        );
+        // ✅ NEW: Fetch the actual last message document to get its true status
+        const lastMsgDoc = await Message.findOne({ conversationId: chat._id }).sort({ createdAt: -1 });
 
         return {
-          ...conv,
+          ...chat,
           participants: enrichedParticipants,
           unreadCount: unreadCount,
-          lastMessageStatus: lastMsgObj ? lastMsgObj.status : "sent",
-          lastMessageIsRead: lastMsgObj ? lastMsgObj.isRead : false
+          // ✅ NEW: Expose the status to the Flutter app
+          lastMessageStatus: lastMsgDoc ? lastMsgDoc.status : "sent",
+          lastMessageIsRead: lastMsgDoc ? lastMsgDoc.isRead : false,
         };
-      })
+      }),
     );
 
-    res.json({ success: true, data: enrichedConversations });
-  } catch (err) {
-    console.error("Fetch Conversations Error:", err);
-    res.status(500).json({ success: false, message: "Failed to fetch conversations" });
-  }
-});
-
-// ---------------------------------------------------------
-// 2. DELETE CONVERSATION (Soft Delete)
-// ---------------------------------------------------------
-router.delete("/conversation/:conversationId", verify, async (req, res) => {
-  try {
-    // ✅ FIX: Use Soft Deletion via $addToSet
-    const conversation = await Conversation.findOneAndUpdate(
-      { _id: req.params.conversationId },
-      { $addToSet: { deletedFor: req.user._id } },
-      { new: true }
-    );
-
-    if (conversation) {
-       // Also soft delete all messages within this conversation for this user
-       await Message.updateMany(
-         { conversationId: req.params.conversationId },
-         { $addToSet: { deletedFor: req.user._id } }
-       );
-
-       // Optional: Hard delete cleanup. If ALL participants have deleted it, erase it permanently to save space.
-       if (!conversation.isGroup && conversation.deletedFor.length >= conversation.participants.length) {
-          await Conversation.findByIdAndDelete(req.params.conversationId);
-          await Message.deleteMany({ conversationId: req.params.conversationId });
-       }
-    }
-
-    res.status(200).json({ success: true, message: "Deleted." });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// ---------------------------------------------------------
-// 3. EDIT & DELETE MESSAGE
-// ---------------------------------------------------------
-router.put("/message/:id", verify, async (req, res) => {
-  try {
-    const msg = await Message.findById(req.params.id);
-    if (!msg) return res.status(404).json({ message: "Not found" });
-    if (msg.sender.toString() !== req.user._id)
-      return res.status(403).json({ message: "Unauthorized" });
-    msg.text = req.body.text;
-    msg.isEdited = true;
-    await msg.save();
-    res.status(200).json(msg);
+    const validChats = enrichedChats.filter((chat) => chat !== null);
+    res.json({ success: true, data: validChats });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
 
-router.delete("/message/:id", verify, async (req, res) => {
+// ---------------------------------------------------------
+// 3. START OR GET CONVERSATION (LAZY CREATION FIX)
+// ---------------------------------------------------------
+router.post("/start", verify, async (req, res) => {
+  const { receiverId, groupId } = req.body;
+
+  if (!receiverId && !groupId) {
+    return res.status(400).json({ message: "Missing receiverId or groupId" });
+  }
+
   try {
-    const msg = await Message.findById(req.params.id);
-    if (!msg) return res.status(404).json({ message: "Not found" });
+    let chat;
+    if (groupId) {
+      chat = await Conversation.findOne({ groupId: groupId });
+      if (!chat) {
+        const group = await Group.findById(groupId);
+        if (!group) return res.status(404).json({ message: "Group not found" });
 
-    const { deleteForEveryone } = req.body;
+        let initialParticipants = group.members || [];
+        if (!initialParticipants.some((id) => id.toString() === req.user._id))
+          initialParticipants.push(req.user._id);
 
-    // Hard Delete if explicitly requested by sender, otherwise Soft Delete
-    if (deleteForEveryone && msg.sender.toString() === req.user._id) {
-       await Message.findByIdAndDelete(req.params.id);
-       const conversation = await Conversation.findById(msg.conversationId);
-       _emitDeleteEvent(req, msg.conversationId, [msg._id], true, conversation);
+        chat = new Conversation({
+          isGroup: true,
+          groupId: groupId,
+          participants: initialParticipants,
+        });
+        await chat.save();
+      } else {
+        if (!chat.participants.includes(req.user._id)) {
+          const group = await Group.findById(groupId).select("members");
+          if (
+            group &&
+            group.members.some((m) => m.toString() === req.user._id)
+          ) {
+            chat.participants.push(req.user._id);
+            await chat.save();
+          } else {
+            return res
+              .status(403)
+              .json({ message: "You are no longer a member of this group." });
+          }
+        }
+      }
     } else {
-       await Message.findByIdAndUpdate(req.params.id, { $addToSet: { deletedFor: req.user._id } });
-       const conversation = await Conversation.findById(msg.conversationId);
-       _emitDeleteEvent(req, msg.conversationId, [msg._id], false, conversation);
+      chat = await Conversation.findOne({
+        isGroup: false,
+        participants: { $all: [req.user._id, receiverId], $size: 2 },
+      });
+
+      if (!chat) {
+        return res.status(200).json({ success: true, data: null });
+      }
     }
-    
-    res.status(200).json({ success: true, message: "Deleted" });
+
+    const chatObj = chat.toObject ? chat.toObject() : chat;
+    res.status(200).json({ success: true, data: chatObj });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Chat Start Error:", err);
+    res.status(500).json({ message: err.message || "Failed to start chat" });
   }
 });
 
@@ -223,7 +251,6 @@ router.post("/delete-multiple", verify, async (req, res) => {
 
       const latestMsg = await Message.findOne({
         conversationId: firstMsg.conversationId,
-        deletedFor: { $ne: req.user._id }
       }).sort({ createdAt: -1 });
 
       let newPreview = "";
@@ -300,75 +327,7 @@ async function _emitDeleteEvent(
 }
 
 // ---------------------------------------------------------
-// 5. START OR GET CONVERSATION (LAZY CREATION FIX)
-// ---------------------------------------------------------
-router.post("/start", verify, async (req, res) => {
-  const { receiverId, groupId } = req.body;
-
-  if (!receiverId && !groupId) {
-    return res.status(400).json({ message: "Missing receiverId or groupId" });
-  }
-
-  try {
-    let chat;
-    if (groupId) {
-      chat = await Conversation.findOne({ groupId: groupId });
-      if (!chat) {
-        const group = await Group.findById(groupId);
-        if (!group) return res.status(404).json({ message: "Group not found" });
-
-        let initialParticipants = group.members || [];
-        if (!initialParticipants.some((id) => id.toString() === req.user._id))
-          initialParticipants.push(req.user._id);
-
-        chat = new Conversation({
-          isGroup: true,
-          groupId: groupId,
-          participants: initialParticipants,
-        });
-        await chat.save();
-      } else {
-        if (!chat.participants.includes(req.user._id)) {
-          const group = await Group.findById(groupId).select("members");
-          if (
-            group &&
-            group.members.some((m) => m.toString() === req.user._id)
-          ) {
-            chat.participants.push(req.user._id);
-            await chat.save();
-          } else {
-            return res
-              .status(403)
-              .json({ message: "You are no longer a member of this group." });
-          }
-        }
-      }
-    } else {
-      chat = await Conversation.findOne({
-        isGroup: false,
-        participants: { $all: [req.user._id, receiverId], $size: 2 },
-      });
-
-      if (!chat) {
-        return res.status(200).json({ success: true, data: null });
-      } else {
-        // ✅ If the chat was soft-deleted, revive it!
-        if (chat.deletedFor.includes(req.user._id)) {
-           await Conversation.findByIdAndUpdate(chat._id, { $pull: { deletedFor: req.user._id } });
-        }
-      }
-    }
-
-    const chatObj = chat.toObject ? chat.toObject() : chat;
-    res.status(200).json({ success: true, data: chatObj });
-  } catch (err) {
-    console.error("Chat Start Error:", err);
-    res.status(500).json({ message: err.message || "Failed to start chat" });
-  }
-});
-
-// ---------------------------------------------------------
-// 6. GET MESSAGES
+// 5. GET MESSAGES
 // ---------------------------------------------------------
 router.get("/:conversationId", verify, async (req, res) => {
   try {
@@ -383,8 +342,6 @@ router.get("/:conversationId", verify, async (req, res) => {
 
     const { beforeId } = req.query;
     const limit = 20;
-    
-    // ✅ FIX: Hide messages that this user soft-deleted
     let query = {
       conversationId: req.params.conversationId,
       deletedFor: { $ne: req.user._id },
@@ -442,7 +399,7 @@ router.get("/:conversationId", verify, async (req, res) => {
 });
 
 // ---------------------------------------------------------
-// 7. SEND MESSAGE
+// 6. SEND MESSAGE
 // ---------------------------------------------------------
 router.post(
   "/message/send",
@@ -485,27 +442,30 @@ router.post(
             updatedAt: Date.now(),
           });
           await conversation.save();
-        } else {
-           // Revive chat if it was deleted
-           if (conversation.deletedFor.length > 0) {
-               await Conversation.findByIdAndUpdate(conversation._id, { $set: { deletedFor: [] } });
-           }
         }
         activeConvId = conversation._id;
       } else {
         conversation = await Conversation.findById(activeConvId);
         if (!conversation)
           return res.status(404).json({ message: "Conversation not found" });
-          
-        // ✅ FIX: Revive the conversation for the other user if they had deleted it
-        if (conversation.deletedFor.length > 0) {
-            await Conversation.findByIdAndUpdate(activeConvId, { $set: { deletedFor: [] } });
-        }
       }
 
       if (conversation.isGroup && conversation.groupId) {
-        if (!chat.participants.includes(req.user._id)) {
-           return res.status(403).json({ message: "You are no longer a participant of this group." });
+        const group = await Group.findById(conversation.groupId);
+        if (
+          group &&
+          !group.members.some((m) => m.toString() === req.user._id)
+        ) {
+          return res.status(403).json({
+            message: "You are no longer a participant of this group.",
+          });
+        }
+        if (
+          group &&
+          group.members.length !== conversation.participants.length
+        ) {
+          conversation.participants = group.members;
+          await conversation.save();
         }
       }
 
@@ -555,7 +515,7 @@ router.post(
         });
 
         conversation.participants.forEach(async (participantId) => {
-          if (participantId.toString() === req.user._id.toString()) return;
+          if (participantId.toString() === req.user._id) return;
           try {
             await sendPersonalNotification(
               participantId.toString(),
@@ -570,14 +530,14 @@ router.post(
                 groupName: conversation.groupName,
                 senderName: senderName,
                 profilePicture: senderPic,
-                messageId: savedMessage._id.toString(),
+                messageId: savedMessage._id.toString(), // ✅ ADDED
               },
             );
           } catch (e) {}
         });
       } else {
         conversation.participants.forEach(async (participantId) => {
-          if (participantId.toString() === req.user._id.toString()) return;
+          if (participantId.toString() === req.user._id) return;
           req.io.to(participantId.toString()).emit("new_message", {
             message: messageObj,
             conversationId: conversation._id,
@@ -594,7 +554,7 @@ router.post(
                 isGroup: "false",
                 senderName: senderName,
                 profilePicture: senderPic,
-                messageId: savedMessage._id.toString(),
+                messageId: savedMessage._id.toString(), // ✅ ADDED
               },
             );
           } catch (e) {}
@@ -610,7 +570,7 @@ router.post(
 );
 
 // ---------------------------------------------------------
-// 8. REST API REPLY ENDPOINT (For Background Notifications)
+// 7. REST API REPLY ENDPOINT (For Background Notifications)
 // ---------------------------------------------------------
 router.post("/reply", verify, async (req, res) => {
   try {
@@ -624,11 +584,6 @@ router.post("/reply", verify, async (req, res) => {
     const conversation = await Conversation.findById(conversationId);
     if (!conversation) {
       return res.status(404).json({ message: "Conversation not found" });
-    }
-
-    // ✅ Revive chat if it was deleted
-    if (conversation.deletedFor.length > 0) {
-        await Conversation.findByIdAndUpdate(conversationId, { $set: { deletedFor: [] } });
     }
 
     const newMessage = new Message({
@@ -683,7 +638,7 @@ router.post("/reply", verify, async (req, res) => {
               groupName: conversation.groupName,
               senderName: senderName,
               profilePicture: senderPic,
-              messageId: savedMessage._id.toString(),
+              messageId: savedMessage._id.toString(), // ✅ ADDED
             },
           );
         } catch (e) {}
@@ -707,7 +662,7 @@ router.post("/reply", verify, async (req, res) => {
               isGroup: "false",
               senderName: senderName,
               profilePicture: senderPic,
-              messageId: savedMessage._id.toString(),
+              messageId: savedMessage._id.toString(), // ✅ ADDED
             },
           );
         } catch (e) {}
@@ -722,7 +677,7 @@ router.post("/reply", verify, async (req, res) => {
 });
 
 // ---------------------------------------------------------
-// 9. READ RECEIPT
+// 8. READ RECEIPT
 // ---------------------------------------------------------
 router.put("/read/:conversationId", verify, async (req, res) => {
   try {
@@ -732,9 +687,8 @@ router.put("/read/:conversationId", verify, async (req, res) => {
         sender: { $ne: req.user._id },
         isRead: false,
       },
-      { $set: { status: "read", isRead: true } },
+      { $set: { isRead: true, status: "read" } },
     );
-    
     const conversation = await Conversation.findById(req.params.conversationId);
     if (!conversation) return res.status(200).json({ success: true });
 
@@ -759,13 +713,63 @@ router.put("/read/:conversationId", verify, async (req, res) => {
 });
 
 // ---------------------------------------------------------
-// 10. MARK MESSAGE DELIVERED
+// 9. DELETE CONVERSATION
+// ---------------------------------------------------------
+router.delete("/conversation/:conversationId", verify, async (req, res) => {
+  try {
+    const conversation = await Conversation.findByIdAndDelete(
+      req.params.conversationId,
+    );
+    if (conversation)
+      await Message.deleteMany({ conversationId: req.params.conversationId });
+    res.status(200).json({ message: "Deleted." });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ---------------------------------------------------------
+// 10. EDIT & DELETE MESSAGE
+// ---------------------------------------------------------
+router.put("/message/:id", verify, async (req, res) => {
+  try {
+    const msg = await Message.findById(req.params.id);
+    if (!msg) return res.status(404).json({ message: "Not found" });
+    if (msg.sender.toString() !== req.user._id)
+      return res.status(403).json({ message: "Unauthorized" });
+    msg.text = req.body.text;
+    msg.isEdited = true;
+    await msg.save();
+    res.status(200).json(msg);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.delete("/message/:id", verify, async (req, res) => {
+  try {
+    const msg = await Message.findById(req.params.id);
+    if (!msg) return res.status(404).json({ message: "Not found" });
+
+    await Message.findByIdAndDelete(req.params.id);
+
+    const conversation = await Conversation.findById(msg.conversationId);
+    _emitDeleteEvent(req, msg.conversationId, [msg._id], true, conversation);
+    res.status(200).json({ message: "Deleted" });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ---------------------------------------------------------
+// 11. MARK MESSAGE DELIVERED (Background Push Receipt) ✅ ADDED
 // ---------------------------------------------------------
 router.put("/message/:id/delivered", verify, async (req, res) => {
   try {
     const msg = await Message.findById(req.params.id);
     if (!msg) return res.status(404).json({ message: "Not found" });
 
+    // Only update if it hasn't been read yet
     if (msg.status === "sent" || msg.status === "sending") {
       msg.status = "delivered";
       await msg.save();
