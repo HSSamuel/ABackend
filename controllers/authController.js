@@ -287,7 +287,7 @@ exports.login = asyncHandler(async (req, res) => {
   const token = jwt.sign(
     { _id: userAuth._id, isAdmin: userAuth.isAdmin, canEdit: userAuth.canEdit },
     process.env.JWT_SECRET,
-    { expiresIn: "30d" },
+    { expiresIn: "1d" },
   );
   const refreshToken = jwt.sign(
     { _id: userAuth._id },
