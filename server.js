@@ -98,16 +98,25 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
 // ==========================================
 
 const getOrigins = () => {
-  const envOrigins = process.env.ALLOWED_ORIGINS;
-  if (envOrigins) {
-    return envOrigins.split(",").map((origin) => origin.trim());
+  // 1. Look for the environment variable first (Best Practice)
+  if (process.env.ALLOWED_ORIGINS) {
+    return process.env.ALLOWED_ORIGINS.split(",").map((origin) =>
+      origin.trim(),
+    );
   }
+
+  // 2. Safe fallback ONLY for local development
   if (process.env.NODE_ENV !== "production") {
     return ["http://localhost:3000", "http://localhost:5000"];
   }
 
-  // ✅ FIX: Hardcoded production fallbacks to prevent admin panel lockout
-  return ["https://ascon-st50.onrender.com", "https://asconalumni.org"];
+  // 3. Secure Production Fallback
+  // If in production and ALLOWED_ORIGINS is missing, block all CORS requests
+  // until the environment variable is properly configured in the hosting dashboard.
+  logger.error(
+    "🚨 CRITICAL: ALLOWED_ORIGINS environment variable is missing in production!",
+  );
+  return [];
 };
 
 const allowedOrigins = getOrigins();
