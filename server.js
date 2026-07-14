@@ -19,6 +19,7 @@ const logger = require("./utils/logger");
 
 const { initializeSocket, closeSocket } = require("./services/socketService");
 const runWeeklySmartMatch = require("./services/smartMatchCron");
+const configRoutes = require("./routes/config");
 
 // 1. Initialize the App
 const app = express();
@@ -166,6 +167,7 @@ app.use("/api/polls", require("./routes/polls"));
 app.use("/api/groups", require("./routes/groups"));
 app.use("/api/calls", require("./routes/callLogs"));
 app.use("/api/agora", require("./routes/agora"));
+app.use("/api/config", configRoutes);
 
 app.use(errorHandler);
 
