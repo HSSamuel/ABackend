@@ -571,7 +571,11 @@ const initializeSocket = async (server) => {
         logger.error("Error ending CallLog:", error);
       }
 
-      socket.to(targetUserId).emit("call_ended", { channelName });
+      // ✅ ADDED: Aggressively broadcast the end signal to both the personal room and the call channel
+      if (targetUserId) {
+        socket.to(targetUserId).emit("call_ended", { channelName });
+      }
+      io.to(channelName).emit("call_ended", { channelName });
 
       sendPersonalNotification(targetUserId, "", "", {
         type: "call_ended",
