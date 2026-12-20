@@ -2,45 +2,55 @@ const logger = require("./logger");
 
 const validateEnv = () => {
   const requiredEnv = [
-    "PORT",
     "DB_CONNECT",
     "JWT_SECRET",
     "REFRESH_SECRET",
     "GOOGLE_CLIENT_ID",
-    "NODE_ENV",
     "FIREBASE_SERVICE_ACCOUNT",
     "CLIENT_URL",
     "AGORA_APP_ID",
     "AGORA_APP_CERTIFICATE",
     "MAILERSEND_API_KEY",
     "EMAIL_FROM",
-    "CLOUDINARY_CLOUD_NAME",
-    "CLOUDINARY_API_KEY",
-    "CLOUDINARY_API_SECRET",
   ];
 
   const missing = requiredEnv.filter((env) => !process.env[env]);
 
   if (missing.length > 0) {
-    logger.error(
-      `❌ CRITICAL ERROR: Missing environment variables: ${missing.join(", ")}`,
-    );
+    const msg = `❌ CRITICAL ERROR: Missing environment variables: ${missing.join(", ")}`;
+    console.error(msg);
+    logger.error(msg);
     process.exit(1);
   }
 
-  try {
-    const parsedFirebase = JSON.parse(
-      Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT, "base64").toString(
-        "utf8",
-      ),
+  const hasCloudinary =
+    Boolean(process.env.CLOUDINARY_URL) ||
+    Boolean(
+      (process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUD_NAME) &&
+        (process.env.CLOUDINARY_API_KEY || process.env.CLOUD_API_KEY) &&
+        (process.env.CLOUDINARY_API_SECRET || process.env.CLOUD_API_SECRET),
     );
+
+  if (!hasCloudinary) {
+    const msg =
+      "⚠️ WARNING: Cloudinary environment variables not detected. Image uploads may fail.";
+    console.warn(msg);
+    logger.warn(msg);
+  }
+
+  try {
+    const rawFb = process.env.FIREBASE_SERVICE_ACCOUNT.trim();
+    const fbJsonStr = rawFb.startsWith("{")
+      ? rawFb
+      : Buffer.from(rawFb, "base64").toString("utf8");
+    const parsedFirebase = JSON.parse(fbJsonStr);
     if (!parsedFirebase.project_id || !parsedFirebase.private_key) {
       throw new Error("Missing project_id or private_key");
     }
   } catch (err) {
-    logger.error(
-      `❌ CRITICAL ERROR: FIREBASE_SERVICE_ACCOUNT is not valid base64 JSON (${err.message})`,
-    );
+    const msg = `❌ CRITICAL ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON or base64 JSON (${err.message})`;
+    console.error(msg);
+    logger.error(msg);
     process.exit(1);
   }
 

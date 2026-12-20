@@ -32,11 +32,17 @@ const logger = winston.createLogger({
       filename: path.join(logDir, "exceptions.log"),
       ...fileRotationOptions,
     }),
+    new winston.transports.Console({
+      format: winston.format.combine(winston.format.simple(), logFormat),
+    }),
   ],
   rejectionHandlers: [
     new winston.transports.File({
       filename: path.join(logDir, "rejections.log"),
       ...fileRotationOptions,
+    }),
+    new winston.transports.Console({
+      format: winston.format.combine(winston.format.simple(), logFormat),
     }),
   ],
   transports: [

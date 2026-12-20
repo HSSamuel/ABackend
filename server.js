@@ -28,7 +28,6 @@ const server = http.createServer(app);
 const proxyDepth = process.env.PROXY_DEPTH || 1;
 app.set("trust proxy", Number(proxyDepth));
 
-dotenv.config();
 validateEnv();
 
 // ==========================================
