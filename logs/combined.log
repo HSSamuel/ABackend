@@ -687,3 +687,15 @@
 {"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-07-15 08:23:10"}
 {"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-07-15 08:23:16"}
 {"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-07-15 08:23:16"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-09-22 23:07:29"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-09-22 23:07:30"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-09-22 23:07:30"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-09-22 23:07:46"}
+{"code":"ENOTFOUND","hostname":"_mongodb._tcp.cluster0.3yyczpx.mongodb.net","level":"error","message":"❌ Database Connection Failed: querySrv ENOTFOUND _mongodb._tcp.cluster0.3yyczpx.mongodb.net","stack":"Error: querySrv ENOTFOUND _mongodb._tcp.cluster0.3yyczpx.mongodb.net\n    at QueryReqWrap.onresolve [as oncomplete] (node:internal/dns/promises:294:17)","syscall":"querySrv","timestamp":"2026-09-22 23:07:46"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-09-22 23:13:21"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-09-22 23:13:21"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-09-22 23:13:21"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-09-22 23:13:22"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-09-22 23:13:25"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-09-22 23:13:26"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-09-22 23:16:12"}

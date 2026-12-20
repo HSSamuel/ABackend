@@ -47,9 +47,10 @@ const notificationSchema = new mongoose.Schema({
   },
 });
 
-// ✅ AUTO-DELETE
-// This creates a TTL (Time To Live) index.
-// MongoDB will automatically delete documents 86400 seconds (24 hours) after 'createdAt'.
-notificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 86400 });
+// Auto-delete notifications after 30 days (2,592,000 seconds)
+// Note: In MongoDB Atlas, drop the old `createdAt_1` index once (or run collMod) so the new TTL takes effect.
+notificationSchema.index({ createdAt: 1 }, { expireAfterSeconds: 2592000 });
+notificationSchema.index({ recipientId: 1, createdAt: -1 });
+notificationSchema.index({ isBroadcast: 1, createdAt: -1 });
 
 module.exports = mongoose.model("Notification", notificationSchema);

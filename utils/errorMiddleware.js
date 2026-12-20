@@ -4,20 +4,58 @@ const logger = require("./logger");
 // strictly maintained. Express requires all 4 arguments to recognize this as an
 // error handler, even if 'next' is never invoked inside the function.
 const errorHandler = (err, req, res, next) => {
-  err.statusCode = err.statusCode || 500;
-  err.status = err.status || "error";
+  let statusCode = err.statusCode || 500;
+  let message = err.message || "Something went wrong.";
+  let isOperational = Boolean(err.isOperational);
 
-  // ✅ LOGGING: Use Winston to log essential info
-  logger.error(
-    `${err.statusCode} - ${err.message} - ${req.originalUrl} - ${req.method} - ${req.ip}`,
-  );
+  // Normalize common Mongoose, Multer, and JWT errors into safe 4xx responses
+  if (err.name === "CastError") {
+    statusCode = 400;
+    message = `Invalid ${err.path}: ${err.value}`;
+    isOperational = true;
+  } else if (err.name === "ValidationError") {
+    statusCode = 400;
+    message = Object.values(err.errors || {})
+      .map((e) => e.message)
+      .join(", ");
+    isOperational = true;
+  } else if (err.code === 11000) {
+    statusCode = 409;
+    const dupField = Object.keys(err.keyValue || {})[0] || "field";
+    message = `Duplicate value for ${dupField}.`;
+    isOperational = true;
+  } else if (err.name === "MulterError") {
+    statusCode = 400;
+    message = err.message;
+    isOperational = true;
+  } else if (
+    err.name === "JsonWebTokenError" ||
+    err.name === "TokenExpiredError"
+  ) {
+    statusCode = 401;
+    message = "Invalid or Expired Token";
+    isOperational = true;
+  }
 
-  // Send structured response
-  res.status(err.statusCode).json({
+  const status = `${statusCode}`.startsWith("4") ? "fail" : "error";
+  const logLine = `${statusCode} - ${err.message} - ${req.originalUrl} - ${req.method} - ${req.ip}`;
+
+  if (statusCode >= 500) {
+    logger.error(logLine);
+  } else {
+    logger.warn(logLine);
+  }
+
+  const isProd = process.env.NODE_ENV === "production";
+  const clientMessage =
+    isProd && statusCode >= 500 && !isOperational
+      ? "Something went wrong. Please try again later."
+      : message;
+
+  res.status(statusCode).json({
     success: false,
-    status: err.status,
-    message: err.message,
-    // Only show the stack trace in development mode
+    status,
+    message: clientMessage,
     stack: process.env.NODE_ENV === "development" ? err.stack : undefined,
   });
 };

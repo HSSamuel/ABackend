@@ -1,8 +1,13 @@
 const { generateAlumniId } = require("../utils/idGenerator");
 const Counter = require("../models/Counter");
 
-// ✅ Mock the Mongoose Counter model
+// Mock Mongoose Counter & Winston logger to keep unit tests fast and isolated
 jest.mock("../models/Counter");
+jest.mock("../utils/logger", () => ({
+  info: jest.fn(),
+  warn: jest.fn(),
+  error: jest.fn(),
+}));
 
 describe("Alumni ID Generation Logic", () => {
   beforeEach(() => {

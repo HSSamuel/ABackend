@@ -7,6 +7,7 @@ const admin = require("firebase-admin");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const Group = require("../models/Group");
+const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
 const CallLog = require("../models/CallLog");
 const logger = require("../utils/logger");
@@ -14,7 +15,20 @@ const { sendPersonalNotification } = require("../utils/notificationHandler");
 
 let io;
 let redisClient;
+let redisSubClient;
 const disconnectTimers = new Map();
+
+const isConversationParticipant = async (chatId, userId) => {
+  if (!chatId || !mongoose.Types.ObjectId.isValid(chatId)) return false;
+  return Boolean(
+    await Conversation.exists({ _id: chatId, participants: userId }),
+  );
+};
+
+const isGroupMember = async (groupId, userId) => {
+  if (!groupId || !mongoose.Types.ObjectId.isValid(groupId)) return false;
+  return Boolean(await Group.exists({ _id: groupId, members: userId }));
+};
 
 const activeCallTimers = new Map();
 const MAX_RING_TIME = 60 * 1000;
@@ -31,15 +45,18 @@ const getSocketCount = async (userId) => {
   }
 };
 
-const initializeSocket = async (server) => {
+const initializeSocket = async (server, allowedOrigins = []) => {
   const ioConfig = {
     cors: {
-      origin: "*",
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.includes(origin)) return callback(null, true);
+        logger.warn(`🚫 Blocked Socket CORS request from: ${origin}`);
+        return callback(new Error("Not allowed by CORS"));
+      },
       methods: ["GET", "POST"],
       credentials: true,
     },
-    // ✅ PRESENCE SYNC UPGRADE: Aggressive Ghost Connection Purging
-    // Pings the client every 5 seconds. If no response in 10 seconds, it kills the socket instantly.
     pingTimeout: 15000,
     pingInterval: 10000,
   };
@@ -65,6 +82,7 @@ const initializeSocket = async (server) => {
 
       io.adapter(createAdapter(pubClient, subClient));
       redisClient = pubClient;
+      redisSubClient = subClient;
 
       logger.info("✅ Redis Connected & Adapter Configured");
     } catch (err) {
@@ -85,7 +103,9 @@ const initializeSocket = async (server) => {
 
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-      const user = await UserAuth.findById(decoded._id).select("_id");
+      const user = await UserAuth.findById(decoded._id).select(
+        "_id isVerified",
+      );
       if (!user) {
         logger.warn(
           `Blocked socket connection for deleted/invalid user: ${decoded._id}`,
@@ -93,7 +113,11 @@ const initializeSocket = async (server) => {
         return next(new Error("Authentication error: User no longer exists"));
       }
 
-      socket.userId = decoded._id.toString();
+      if (user.isVerified === false) {
+        return next(new Error("Authentication error: Account pending approval"));
+      }
+
+      socket.userId = user._id.toString();
       return next();
     } catch (err) {
       logger.error(`Socket Auth Error: ${err.message}`);
@@ -130,18 +154,80 @@ const initializeSocket = async (server) => {
       await handleConnection(socket, userId);
     });
 
-    socket.on("join_room", (room) => socket.join(room));
-    socket.on("leave_room", (room) => socket.leave(room));
+    socket.on("join_room", async (room) => {
+      try {
+        if (!room || typeof room !== "string") return;
+        const roomId = room.trim();
+        if (!roomId || roomId === userId) return;
 
-    socket.on("join_group_room", (groupId) => {
-      if (groupId) {
-        socket.join(groupId.toString());
-        logger.info(`User ${userId} dynamically joined group room: ${groupId}`);
+        // 1. Conversation or Group ObjectId rooms — strictly verify membership
+        if (mongoose.Types.ObjectId.isValid(roomId)) {
+          const [inConv, inGroup] = await Promise.all([
+            isConversationParticipant(roomId, userId),
+            isGroupMember(roomId, userId),
+          ]);
+          if (inConv || inGroup) {
+            socket.join(roomId);
+          } else {
+            logger.warn(
+              `🚫 Blocked unauthorized join_room (${roomId}) by user ${userId}`,
+            );
+          }
+          return;
+        }
+
+        // 2. Call channels ("call_...") — block third parties from joining existing 1-on-1 calls
+        if (roomId.startsWith("call_")) {
+          const existingCall = await CallLog.findOne({ channelName: roomId })
+            .sort({ createdAt: -1 })
+            .select("caller receiver status")
+            .lean();
+
+          if (existingCall) {
+            const isCallParticipant =
+              existingCall.caller.toString() === userId ||
+              existingCall.receiver.toString() === userId;
+            if (!isCallParticipant) {
+              logger.warn(
+                `🚫 Blocked unauthorized call channel join (${roomId}) by user ${userId}`,
+              );
+              return;
+            }
+          }
+          socket.join(roomId);
+        }
+      } catch (err) {
+        logger.error(`join_room error: ${err.message}`);
+      }
+    });
+
+    socket.on("leave_room", (room) => {
+      if (!room || typeof room !== "string") return;
+      const roomId = room.trim();
+      if (roomId && roomId !== userId) {
+        socket.leave(roomId);
+      }
+    });
+
+    socket.on("join_group_room", async (groupId) => {
+      try {
+        if (!groupId) return;
+        const gid = groupId.toString();
+        if (await isGroupMember(gid, userId)) {
+          socket.join(gid);
+          logger.info(`User ${userId} dynamically joined group room: ${gid}`);
+        } else {
+          logger.warn(
+            `🚫 Blocked unauthorized join_group_room (${gid}) by user ${userId}`,
+          );
+        }
+      } catch (err) {
+        logger.error(`join_group_room error: ${err.message}`);
       }
     });
 
     socket.on("leave_group_room", (groupId) => {
-      if (groupId) {
+      if (groupId && groupId.toString() !== userId) {
         socket.leave(groupId.toString());
         logger.info(`User ${userId} dynamically left group room: ${groupId}`);
       }
@@ -188,69 +274,101 @@ const initializeSocket = async (server) => {
 
     socket.on(
       "mark_messages_read",
-      async ({ chatId, messageIds, userId: readerId }) => {
+      async ({ chatId, messageIds } = {}) => {
         try {
-          if (!messageIds || messageIds.length === 0) return;
+          if (!chatId || !Array.isArray(messageIds) || messageIds.length === 0)
+            return;
+          if (!(await isConversationParticipant(chatId, userId))) return;
+
           await Message.updateMany(
-            { _id: { $in: messageIds }, conversationId: chatId },
+            {
+              _id: { $in: messageIds },
+              conversationId: chatId,
+              sender: { $ne: userId },
+            },
             { $set: { status: "read", isRead: true } },
           );
-          socket
-            .to(chatId)
-            .emit("messages_read_update", { chatId, messageIds, readerId });
+          socket.to(chatId).emit("messages_read_update", {
+            chatId,
+            messageIds,
+            readerId: userId,
+          });
         } catch (error) {
           logger.error("❌ Error marking messages read:", error);
         }
       },
     );
 
-    socket.on("message_delivered", async ({ messageId, chatId }) => {
+    socket.on("message_delivered", async ({ messageId, chatId } = {}) => {
       try {
-        const msg = await Message.findByIdAndUpdate(
-          messageId,
-          { status: "delivered" },
+        if (!messageId || !chatId) return;
+        if (!(await isConversationParticipant(chatId, userId))) return;
+
+        const msg = await Message.findOneAndUpdate(
+          {
+            _id: messageId,
+            conversationId: chatId,
+            sender: { $ne: userId },
+            status: "sent",
+          },
+          { $set: { status: "delivered" } },
           { new: true },
         );
         if (msg) {
-          io.to(chatId).emit("message_status_update", {
-            messageId,
+          const payload = {
+            messageId: msg._id,
             status: "delivered",
-            chatId,
-          });
+            chatId: msg.conversationId.toString(),
+          };
+          io.to(msg.conversationId.toString()).emit(
+            "message_status_update",
+            payload,
+          );
+          io.to(msg.sender.toString()).emit("message_status_update", payload);
         }
       } catch (error) {
         logger.error("Delivered status error:", error);
       }
     });
 
-    socket.on("typing", ({ receiverId, conversationId, groupId }) => {
-      if (groupId) {
+    socket.on("typing", async ({ conversationId, groupId } = {}) => {
+      if (groupId && (await isGroupMember(groupId, userId))) {
         socket
           .to(groupId)
           .emit("typing_start", { senderId: userId, conversationId });
-      } else if (conversationId) {
+      } else if (
+        conversationId &&
+        (await isConversationParticipant(conversationId, userId))
+      ) {
         socket
           .to(conversationId)
           .emit("typing_start", { senderId: userId, conversationId });
       }
     });
 
-    socket.on("stop_typing", ({ receiverId, conversationId, groupId }) => {
-      if (groupId) {
+    socket.on("stop_typing", async ({ conversationId, groupId } = {}) => {
+      if (groupId && (await isGroupMember(groupId, userId))) {
         socket
           .to(groupId)
           .emit("typing_stop", { senderId: userId, conversationId });
-      } else if (conversationId) {
+      } else if (
+        conversationId &&
+        (await isConversationParticipant(conversationId, userId))
+      ) {
         socket
           .to(conversationId)
           .emit("typing_stop", { senderId: userId, conversationId });
       }
     });
 
-    socket.on("add_reaction", async ({ messageId, chatId, emoji }) => {
+    socket.on("add_reaction", async ({ messageId, emoji } = {}) => {
       try {
+        if (!messageId || !emoji || typeof emoji !== "string") return;
         const msg = await Message.findById(messageId);
         if (!msg) return;
+
+        const convId = msg.conversationId.toString();
+        if (!(await isConversationParticipant(convId, userId))) return;
 
         const existingIndex = msg.reactions.findIndex(
           (r) => r.userId === userId && r.emoji === emoji,
@@ -265,10 +383,10 @@ const initializeSocket = async (server) => {
 
         await msg.save();
 
-        io.to(chatId).emit("message_reaction_update", {
+        io.to(convId).emit("message_reaction_update", {
           messageId,
           reactions: msg.reactions,
-          conversationId: chatId,
+          conversationId: convId,
         });
       } catch (error) {
         logger.error("Reaction Error:", error);
@@ -439,17 +557,31 @@ const initializeSocket = async (server) => {
       },
     );
 
-    socket.on("answer_call", async ({ targetUserId, channelName }) => {
+    socket.on("answer_call", async ({ targetUserId, channelName } = {}) => {
+      if (!channelName) return;
+
       try {
-        await CallLog.findOneAndUpdate(
-          { channelName: channelName },
-          { status: "ongoing", startTime: new Date() },
-        );
+        const existingLog = await CallLog.findOne({ channelName: channelName })
+          .sort({ createdAt: -1 })
+          .select("caller receiver");
+
+        if (existingLog) {
+          const isParticipant =
+            existingLog.caller.toString() === userId ||
+            existingLog.receiver.toString() === userId;
+          if (!isParticipant) return;
+
+          existingLog.status = "ongoing";
+          existingLog.startTime = new Date();
+          await existingLog.save();
+        }
       } catch (error) {
         logger.error("Error answering CallLog:", error);
       }
 
-      socket.to(targetUserId).emit("call_answered", { channelName });
+      if (targetUserId) {
+        socket.to(targetUserId).emit("call_answered", { channelName });
+      }
 
       const callKey = `${channelName}_${userId}`;
       const callData = activeCallTimers.get(callKey);
@@ -523,20 +655,31 @@ const initializeSocket = async (server) => {
       }
     });
 
-    socket.on("end_call", async ({ targetUserId, channelName }) => {
+    socket.on("end_call", async ({ targetUserId, channelName } = {}) => {
+      if (!channelName) return;
+
+      let matchedActiveCall = false;
       for (const [key, callData] of activeCallTimers.entries()) {
         if (
           key.startsWith(`${channelName}_`) &&
           (callData.caller === userId || callData.receiver === userId)
         ) {
+          matchedActiveCall = true;
           clearTimeout(callData.timer);
           activeCallTimers.delete(key);
         }
       }
 
       try {
-        const log = await CallLog.findOne({ channelName: channelName });
+        const log = await CallLog.findOne({ channelName: channelName }).sort({
+          createdAt: -1,
+        });
         if (log) {
+          const isParticipant =
+            log.caller.toString() === userId ||
+            log.receiver.toString() === userId;
+          if (!isParticipant) return;
+
           let finalStatus = "ended";
           let duration = 0;
 
@@ -566,64 +709,89 @@ const initializeSocket = async (server) => {
               log.receiver.toString(),
             );
           }
+
+          const otherParticipant =
+            log.caller.toString() === userId
+              ? log.receiver.toString()
+              : log.caller.toString();
+
+          socket.to(otherParticipant).emit("call_ended", { channelName });
+          io.to(channelName).emit("call_ended", { channelName });
+
+          sendPersonalNotification(otherParticipant, "", "", {
+            type: "call_ended",
+            channelName: channelName,
+            reason: "Caller Ended",
+          });
+          return;
         }
       } catch (error) {
         logger.error("Error ending CallLog:", error);
       }
 
-      // ✅ ADDED: Aggressively broadcast the end signal to both the personal room and the call channel
+      // Fallback for group calls (no CallLog) — require active call participation
+      if (!matchedActiveCall) return;
+
       if (targetUserId) {
         socket.to(targetUserId).emit("call_ended", { channelName });
+        sendPersonalNotification(targetUserId, "", "", {
+          type: "call_ended",
+          channelName: channelName,
+          reason: "Caller Ended",
+        });
       }
       io.to(channelName).emit("call_ended", { channelName });
-
-      sendPersonalNotification(targetUserId, "", "", {
-        type: "call_ended",
-        channelName: channelName,
-        reason: "Caller Ended",
-      });
     });
 
-    socket.on("reject_call", async ({ targetUserId, reason }) => {
-      if (targetUserId) {
-        io.to(targetUserId).emit("call_rejected", {
-          callerId: userId,
+    socket.on("reject_call", async ({ targetUserId, reason } = {}) => {
+      if (!targetUserId) return;
+
+      let activeMatch = null;
+      for (const [key, data] of activeCallTimers.entries()) {
+        if (data.receiver === userId && data.caller === targetUserId) {
+          clearTimeout(data.timer);
+          activeCallTimers.delete(key);
+          activeMatch = data;
+          break;
+        }
+      }
+
+      if (!activeMatch) {
+        const initiatedLog = await CallLog.findOne({
+          caller: targetUserId,
+          receiver: userId,
+          status: "initiated",
+        })
+          .sort({ createdAt: -1 })
+          .lean();
+        if (!initiatedLog) return;
+        activeMatch = { channelName: initiatedLog.channelName };
+      }
+
+      io.to(targetUserId).emit("call_rejected", {
+        callerId: userId,
+        channelName: activeMatch.channelName,
+        reason: reason || "user_busy",
+      });
+
+      try {
+        const updatedLog = await CallLog.findOneAndUpdate(
+          { channelName: activeMatch.channelName, status: "initiated" },
+          { status: "declined", endTime: new Date() },
+          { new: true },
+        ).lean();
+
+        if (updatedLog) {
+          _emitEnrichedCallLog(io, socket, updatedLog, targetUserId, userId);
+        }
+
+        sendPersonalNotification(targetUserId, "", "", {
+          type: "call_rejected",
+          channelName: activeMatch.channelName,
           reason: reason || "user_busy",
         });
-
-        for (const [key, data] of activeCallTimers.entries()) {
-          if (data.receiver === userId && data.caller === targetUserId) {
-            clearTimeout(data.timer);
-            activeCallTimers.delete(key);
-
-            try {
-              const updatedLog = await CallLog.findOneAndUpdate(
-                { channelName: data.channelName, status: "initiated" },
-                { status: "declined", endTime: new Date() },
-                { new: true },
-              ).lean();
-
-              if (updatedLog) {
-                _emitEnrichedCallLog(
-                  io,
-                  socket,
-                  updatedLog,
-                  targetUserId,
-                  userId,
-                );
-              }
-
-              sendPersonalNotification(targetUserId, "", "", {
-                type: "call_rejected",
-                channelName: data.channelName,
-                reason: reason || "user_busy",
-              });
-            } catch (error) {
-              logger.error("Error updating CallLog on busy reject:", error);
-            }
-            break;
-          }
-        }
+      } catch (error) {
+        logger.error("Error updating CallLog on busy reject:", error);
       }
     });
 
@@ -736,12 +904,22 @@ const getIO = () => {
 
 const closeSocket = async () => {
   if (io) {
-    io.close();
+    io.disconnectSockets(true);
+    await new Promise((resolve) => io.close(() => resolve()));
     logger.info("🛑 Socket.io server closed.");
   }
+
+  for (const timer of disconnectTimers.values()) clearTimeout(timer);
+  disconnectTimers.clear();
+  for (const callData of activeCallTimers.values()) clearTimeout(callData.timer);
+  activeCallTimers.clear();
   if (redisClient && redisClient.isOpen) {
     await redisClient.quit();
-    logger.info("🛑 Redis client disconnected.");
+    logger.info("🛑 Redis pub client disconnected.");
+  }
+  if (redisSubClient && redisSubClient.isOpen) {
+    await redisSubClient.quit();
+    logger.info("🛑 Redis sub client disconnected.");
   }
 };
 

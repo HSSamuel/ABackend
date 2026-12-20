@@ -42,4 +42,7 @@ const callLogSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+callLogSchema.index({ caller: 1, createdAt: -1 });
+callLogSchema.index({ receiver: 1, createdAt: -1 });
+
 module.exports = mongoose.model("CallLog", callLogSchema);

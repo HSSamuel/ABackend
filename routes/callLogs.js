@@ -1,46 +1,60 @@
 const router = require("express").Router();
+const mongoose = require("mongoose");
 const CallLog = require("../models/CallLog");
 const UserProfile = require("../models/UserProfile");
 const verify = require("./verifyToken");
 
 // ==========================================
-// 1. GET MY CALL HISTORY
+// 1. GET MY CALL HISTORY (Batched, No N+1)
 // ==========================================
 router.get("/", verify, async (req, res) => {
   try {
-    const userId = req.user._id;
+    const userId = req.user._id.toString();
 
     const logs = await CallLog.find({
       $or: [{ caller: userId }, { receiver: userId }],
-      // ✅ FIX: Hide logs that this specific user has soft-deleted
       deletedFor: { $ne: userId },
     })
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
 
-    const enrichedLogs = await Promise.all(
-      logs.map(async (log) => {
-        const isCaller = log.caller.toString() === userId.toString();
-        const otherId = isCaller ? log.receiver : log.caller;
+    const otherIds = [
+      ...new Set(
+        logs.map((log) =>
+          log.caller.toString() === userId
+            ? log.receiver.toString()
+            : log.caller.toString(),
+        ),
+      ),
+    ];
 
-        const profile = await UserProfile.findOne({ userId: otherId }).select(
-          "fullName profilePicture",
-        );
+    const profiles = await UserProfile.find({ userId: { $in: otherIds } })
+      .select("userId fullName profilePicture")
+      .lean();
 
-        return {
-          _id: log._id,
-          type: _determineType(log, isCaller),
-          callType: log.callType || "voice",
-          remoteId: otherId,
-          remoteName: profile ? profile.fullName : "Unknown User",
-          remotePic: profile ? profile.profilePicture : "",
-          status: log.status,
-          duration: log.duration,
-          createdAt: log.createdAt,
-        };
-      }),
-    );
+    const profileMap = {};
+    profiles.forEach((p) => {
+      profileMap[p.userId.toString()] = p;
+    });
+
+    const enrichedLogs = logs.map((log) => {
+      const isCaller = log.caller.toString() === userId;
+      const otherId = isCaller ? log.receiver : log.caller;
+      const profile = profileMap[otherId.toString()];
+
+      return {
+        _id: log._id,
+        type: _determineType(log, isCaller),
+        callType: log.callType || "voice",
+        remoteId: otherId,
+        remoteName: profile ? profile.fullName : "Unknown User",
+        remotePic: profile ? profile.profilePicture : "",
+        status: log.status,
+        duration: log.duration,
+        createdAt: log.createdAt,
+      };
+    });
 
     res.json({ success: true, data: enrichedLogs });
   } catch (err) {
@@ -57,18 +71,31 @@ function _determineType(log, isCaller) {
 }
 
 // ==========================================
-// 2. DELETE CALL LOG
+// 2. DELETE CALL LOG (Soft Delete)
 // ==========================================
 router.delete("/:id", verify, async (req, res) => {
   try {
-    // ✅ FIX: Use $addToSet to perform a Soft Delete instead of findOneAndDelete
-    await CallLog.findOneAndUpdate(
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid call log ID" });
+    }
+
+    const updated = await CallLog.findOneAndUpdate(
       {
         _id: req.params.id,
         $or: [{ caller: req.user._id }, { receiver: req.user._id }],
       },
       { $addToSet: { deletedFor: req.user._id } },
+      { new: true },
     );
+
+    if (!updated) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Call log not found" });
+    }
+
     res.json({ success: true, message: "Deleted" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

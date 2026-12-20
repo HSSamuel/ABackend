@@ -3,6 +3,7 @@ const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const UserSettings = require("../models/UserSettings");
 const Group = require("../models/Group");
+const Conversation = require("../models/Conversation");
 const verifyToken = require("./verifyToken");
 const upload = require("../config/cloudinary");
 const { generateAlumniId } = require("../utils/idGenerator");
@@ -46,18 +47,34 @@ router.put("/update", verifyToken, (req, res) => {
     }
 
     try {
-      // 1. Sanitize Year
-      let newYear = req.body.yearOfAttendance;
-      if (!newYear || newYear === "null" || newYear === "" || isNaN(newYear)) {
-        newYear = null;
-      }
-
-      // 2. Fetch Current Profile
+      // 1. Fetch Current Profile
       const currentProfile = await UserProfile.findOne({
         userId: req.user._id,
       });
       if (!currentProfile) {
         return res.status(404).json({ message: "User profile not found" });
+      }
+
+      // 2. Sanitize & Validate Year only if explicitly provided
+      const hasYearField = Object.prototype.hasOwnProperty.call(
+        req.body,
+        "yearOfAttendance",
+      );
+      let newYear = currentProfile.yearOfAttendance;
+      if (hasYearField) {
+        const rawYear = req.body.yearOfAttendance;
+        if (!rawYear || rawYear === "null" || rawYear === "") {
+          newYear = currentProfile.yearOfAttendance || null;
+        } else {
+          const parsed = Number(rawYear);
+          const currentYear = new Date().getFullYear();
+          if (isNaN(parsed) || parsed < 1973 || parsed > currentYear) {
+            return res.status(400).json({
+              message: `Year of attendance must be between 1973 and ${currentYear}.`,
+            });
+          }
+          newYear = parsed;
+        }
       }
 
       // Generate Alumni ID if missing
@@ -69,18 +86,24 @@ router.put("/update", verifyToken, (req, res) => {
         isFirstTimeSetup = true;
       }
 
-      // 3. GROUP SYNC LOGIC (Year Change)
+      // 3. GROUP & CONVERSATION SYNC LOGIC (Year Change)
       const oldYear = currentProfile.yearOfAttendance;
       if (newYear && newYear != oldYear) {
         if (oldYear) {
           const oldGroupName = `Class of ${oldYear}`;
-          await Group.findOneAndUpdate(
+          const oldGroup = await Group.findOneAndUpdate(
             { name: oldGroupName, type: "Class" },
-            { $pull: { members: req.user._id } },
+            { $pull: { members: req.user._id, admins: req.user._id } },
           );
+          if (oldGroup) {
+            await Conversation.updateOne(
+              { groupId: oldGroup._id },
+              { $pull: { participants: req.user._id } },
+            );
+          }
         }
         const newGroupName = `Class of ${newYear}`;
-        await Group.findOneAndUpdate(
+        const newGroup = await Group.findOneAndUpdate(
           { name: newGroupName, type: "Class" },
           {
             $addToSet: { members: req.user._id },
@@ -90,19 +113,30 @@ router.put("/update", verifyToken, (req, res) => {
           },
           { upsert: true, new: true },
         );
+        if (newGroup) {
+          await Conversation.updateOne(
+            { groupId: newGroup._id },
+            { $addToSet: { participants: req.user._id } },
+          );
+        }
       }
 
-      // 4. ✅ CLEANED: PREPARE PROFILE DATA (Old fields completely removed)
+      // 4. Prepare Partial-Safe Update Payload
       const profileUpdateData = {
-        fullName: req.body.fullName,
-        bio: req.body.bio,
-        jobTitle: req.body.jobTitle,
-        organization: req.body.organization,
-        yearOfAttendance: newYear,
         alumniId: generatedAlumniId,
-        programmeTitle: req.body.programmeTitle,
-        customProgramme: req.body.customProgramme,
       };
+      if (req.body.fullName !== undefined)
+        profileUpdateData.fullName = req.body.fullName;
+      if (req.body.bio !== undefined) profileUpdateData.bio = req.body.bio;
+      if (req.body.jobTitle !== undefined)
+        profileUpdateData.jobTitle = req.body.jobTitle;
+      if (req.body.organization !== undefined)
+        profileUpdateData.organization = req.body.organization;
+      if (hasYearField) profileUpdateData.yearOfAttendance = newYear;
+      if (req.body.programmeTitle !== undefined)
+        profileUpdateData.programmeTitle = req.body.programmeTitle;
+      if (req.body.customProgramme !== undefined)
+        profileUpdateData.customProgramme = req.body.customProgramme;
 
       if (req.file) {
         profileUpdateData.profilePicture = req.file.path;
@@ -115,23 +149,27 @@ router.put("/update", verifyToken, (req, res) => {
         { new: true, runValidators: true },
       );
 
-      // Fetch settings just to maintain UI data contract safely
-      const currentSettings =
-        (await UserSettings.findOne({ userId: req.user._id })) || {};
+      const currentSettings = await UserSettings.findOne({
+        userId: req.user._id,
+      });
 
-      // 6. NOTIFY PEERS (Only on first-time setup)
       if (isFirstTimeSetup) {
         notifyPeersOfNewUser(updatedProfile).catch((err) =>
           console.error("❌ Peer notification failed:", err),
         );
       }
 
-      res
-        .status(200)
-        .json({
-          ...updatedProfile.toObject(),
-          ...(currentSettings.toObject ? currentSettings.toObject() : {}),
-        });
+      const profileObj = updatedProfile.toObject();
+      const settingsObj = currentSettings ? currentSettings.toObject() : {};
+      delete profileObj._id;
+      delete settingsObj._id;
+
+      res.status(200).json({
+        ...profileObj,
+        ...settingsObj,
+        _id: req.user._id,
+        userId: req.user._id,
+      });
     } catch (dbError) {
       console.error("❌ DATABASE ERROR:", dbError);
       res
@@ -147,7 +185,9 @@ router.put("/update", verifyToken, (req, res) => {
 router.get("/me", verifyToken, async (req, res) => {
   try {
     const [auth, profile, settings] = await Promise.all([
-      UserAuth.findById(req.user._id).select("-password"),
+      UserAuth.findById(req.user._id).select(
+        "email isVerified isAdmin canEdit canCreatePolls isOnline lastSeen",
+      ),
       UserProfile.findOne({ userId: req.user._id }),
       UserSettings.findOne({ userId: req.user._id }),
     ]);
@@ -157,23 +197,30 @@ router.get("/me", verifyToken, async (req, res) => {
     }
 
     const completeness = calculateProfileCompleteness(profile);
+    const profileObj = profile.toObject();
+    const settingsObj = settings ? settings.toObject() : {};
+    delete profileObj._id;
+    delete settingsObj._id;
 
     const fullProfile = {
+      ...profileObj,
+      ...settingsObj,
       _id: auth._id,
+      userId: auth._id,
       email: auth.email,
       isVerified: auth.isVerified,
       isAdmin: auth.isAdmin,
+      canEdit: auth.canEdit,
+      canCreatePolls: auth.canCreatePolls,
       isOnline: auth.isOnline,
       lastSeen: auth.lastSeen,
-      ...profile.toObject(),
-      ...(settings ? settings.toObject() : {}),
       profileCompletionPercent: completeness.percent,
       isProfileComplete: completeness.isComplete,
     };
 
     res.status(200).json(fullProfile);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ message: err.message });
   }
 });
 

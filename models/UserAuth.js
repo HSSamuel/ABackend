@@ -3,8 +3,16 @@ const mongoose = require("mongoose");
 const userAuthSchema = new mongoose.Schema(
   {
     // Core Authentication
-    email: { type: String, required: true, max: 255, min: 6, unique: true },
-    password: { type: String, required: true, max: 1024, min: 6 },
+    email: {
+      type: String,
+      required: true,
+      minlength: 6,
+      maxlength: 255,
+      unique: true,
+      lowercase: true,
+      trim: true,
+    },
+    password: { type: String, required: true, minlength: 6, maxlength: 1024 },
 
     // System & Auth States
     isVerified: { type: Boolean, default: true },
@@ -39,16 +47,18 @@ const userAuthSchema = new mongoose.Schema(
 userAuthSchema.pre("save", function () {
   const MAX_TOKENS = 5;
 
-  // Cap fcmTokens: slice(-MAX_TOKENS) reliably keeps the 5 most recent elements regardless of array orientation
+  // Cap fcmTokens: authController & notifications.js insert newest tokens at index 0 ($position: 0)
   if (this.fcmTokens && this.fcmTokens.length > MAX_TOKENS) {
-    this.fcmTokens = this.fcmTokens.slice(-MAX_TOKENS);
+    this.fcmTokens = this.fcmTokens.slice(0, MAX_TOKENS);
   }
 
-  // Cap refreshTokens: The authController appends to the end,
-  // so the last 5 elements are the newest ones.
+  // Cap refreshTokens: authController appends newest tokens to the end
   if (this.refreshTokens && this.refreshTokens.length > MAX_TOKENS) {
     this.refreshTokens = this.refreshTokens.slice(-MAX_TOKENS);
   }
 });
+
+userAuthSchema.index({ resetPasswordToken: 1 }, { sparse: true });
+userAuthSchema.index({ isVerified: 1 });
 
 module.exports = mongoose.model("UserAuth", userAuthSchema);

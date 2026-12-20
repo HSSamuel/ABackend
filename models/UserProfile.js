@@ -11,7 +11,13 @@ const userProfileSchema = new mongoose.Schema(
     },
 
     // Core Identity
-    fullName: { type: String, required: true, min: 6, max: 255 },
+    fullName: {
+      type: String,
+      required: true,
+      minlength: 2,
+      maxlength: 255,
+      trim: true,
+    },
     alumniId: { type: String, unique: true, sparse: true },
     profilePicture: { type: String, default: "" },
     bio: { type: String, default: "" },
@@ -29,11 +35,12 @@ const userProfileSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
-// Adjusted indexing to match available fields
 userProfileSchema.index({
   fullName: "text",
   jobTitle: "text",
   organization: "text",
 });
+userProfileSchema.index({ yearOfAttendance: -1 });
+userProfileSchema.index({ programmeTitle: 1 });
 
 module.exports = mongoose.model("UserProfile", userProfileSchema);

@@ -15,33 +15,51 @@ const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const cloudinary = require("../config/cloudinary").cloudinary;
 
-// --- Config 1: Group Icons (Images Only) ---
+// --- Config 1: Group Icons (Images Only, 5 MB Max) ---
 const iconStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
     folder: "ascon_groups",
-    allowed_formats: ["jpg", "png", "jpeg"],
+    allowed_formats: ["jpg", "png", "jpeg", "webp"],
   },
 });
-const uploadIcon = multer({ storage: iconStorage });
+const uploadIcon = multer({
+  storage: iconStorage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
 
-// --- Config 2: Group Documents (PDFs, Docs, etc.) ---
+// --- Config 2: Group Documents (Safe Docs Only, 15 MB Max) ---
+const ALLOWED_GROUP_DOCS =
+  /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip|jpg|jpeg|png|webp)$/i;
+
 const docStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
     folder: "ascon_group_docs",
     resource_type: "raw",
     format: async (req, file) => {
-      const ext = file.originalname.split(".").pop();
-      return ext;
+      if (!file.originalname.includes(".")) return undefined;
+      return file.originalname.split(".").pop().toLowerCase();
     },
-    public_id: (req, file) =>
-      file.originalname.split(".")[0] + "_" + Date.now(),
+    public_id: (req, file) => {
+      const cleanName = file.originalname
+        .replace(/\.[^/.]+$/, "")
+        .replace(/[^a-zA-Z0-9]/g, "_");
+      return `${cleanName}_${Date.now()}`;
+    },
   },
 });
-const uploadDoc = multer({ storage: docStorage });
+const uploadDoc = multer({
+  storage: docStorage,
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_GROUP_DOCS.test(file.originalname)) {
+      return cb(new Error("Unsupported document format."));
+    }
+    cb(null, true);
+  },
+});
 
-// Helper to safely check if a user is an admin
 const isUserAdmin = (group, userId) => {
   if (!group || !group.admins) return false;
   return group.admins.some(
@@ -49,13 +67,51 @@ const isUserAdmin = (group, userId) => {
   );
 };
 
+const isUserMember = (group, userId) => {
+  if (!group || !group.members) return false;
+  return group.members.some(
+    (memberId) => memberId.toString() === userId.toString(),
+  );
+};
+
+const verifyGroupMember = async (req, res, next) => {
+  try {
+    const group = await Group.findById(req.params.groupId);
+    if (!group) return res.status(404).json({ message: "Group not found" });
+    if (!isUserMember(group, req.user._id) && !req.user.isAdmin) {
+      return res
+        .status(403)
+        .json({ message: "Access denied. Group members only." });
+    }
+    req.group = group;
+    next();
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+const verifyGroupAdmin = async (req, res, next) => {
+  try {
+    const group = await Group.findById(req.params.groupId);
+    if (!group) return res.status(404).json({ message: "Group not found" });
+    if (!isUserAdmin(group, req.user._id) && !req.user.isAdmin) {
+      return res
+        .status(403)
+        .json({ message: "Only Group Admins can perform this action." });
+    }
+    req.group = group;
+    next();
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
 // ==========================================
 // 1. GET GROUP INFO
 // ==========================================
-router.get("/:groupId/info", verifyToken, async (req, res) => {
+router.get("/:groupId/info", verifyToken, verifyGroupMember, async (req, res) => {
   try {
-    const group = await Group.findById(req.params.groupId).lean();
-    if (!group) return res.status(404).json({ message: "Group not found" });
+    const group = req.group.toObject();
 
     const memberProfiles = await UserProfile.find({
       userId: { $in: group.members },
@@ -90,17 +146,11 @@ router.get("/:groupId/info", verifyToken, async (req, res) => {
 router.put(
   "/:groupId/icon",
   verifyToken,
+  verifyGroupAdmin,
   uploadIcon.single("icon"),
   async (req, res) => {
     try {
-      const group = await Group.findById(req.params.groupId);
-      if (!group) return res.status(404).json({ message: "Group not found" });
-
-      if (!isUserAdmin(group, req.user._id)) {
-        return res
-          .status(403)
-          .json({ message: "Only Admins can change the icon." });
-      }
+      const group = req.group;
 
       if (req.file) {
         group.icon = req.file.path;
@@ -127,6 +177,7 @@ router.put(
 router.post(
   "/:groupId/documents",
   verifyToken,
+  verifyGroupMember,
   uploadDoc.single("file"),
   async (req, res) => {
     try {
@@ -157,46 +208,56 @@ router.post(
 );
 
 // Get Documents
-router.get("/:groupId/documents", verifyToken, async (req, res) => {
-  try {
-    const files = await GroupFile.find({ groupId: req.params.groupId })
-      .populate("uploader", "email _id") // ✅ Get ID to check permission
-      .sort({ createdAt: -1 });
+router.get(
+  "/:groupId/documents",
+  verifyToken,
+  verifyGroupMember,
+  async (req, res) => {
+    try {
+      const files = await GroupFile.find({ groupId: req.params.groupId })
+        .populate("uploader", "email _id")
+        .sort({ createdAt: -1 });
 
-    res.json({ success: true, data: files });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
-// ✅ DELETE DOCUMENT
-router.delete("/:groupId/documents/:docId", verifyToken, async (req, res) => {
-  try {
-    const file = await GroupFile.findById(req.params.docId);
-    if (!file) return res.status(404).json({ message: "File not found" });
-
-    const group = await Group.findById(req.params.groupId);
-
-    // Permission Check: Uploader OR Group Admin
-    const isUploader = file.uploader._id.toString() === req.user._id;
-    const isAdmin = isUserAdmin(group, req.user._id);
-
-    if (!isUploader && !isAdmin) {
-      return res
-        .status(403)
-        .json({ message: "Unauthorized to delete this file." });
+      res.json({ success: true, data: files });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
     }
+  },
+);
 
-    await GroupFile.findByIdAndDelete(req.params.docId);
+// DELETE DOCUMENT (Scoped to groupId + fixed ObjectId string comparison)
+router.delete(
+  "/:groupId/documents/:docId",
+  verifyToken,
+  verifyGroupMember,
+  async (req, res) => {
+    try {
+      const file = await GroupFile.findOne({
+        _id: req.params.docId,
+        groupId: req.params.groupId,
+      });
+      if (!file) return res.status(404).json({ message: "File not found" });
 
-    // Note: To delete from Cloudinary, we'd need the public_id stored in the model.
-    // For now, removing from DB hides it from the app.
+      const group = req.group;
+      const isUploader =
+        file.uploader &&
+        file.uploader.toString() === req.user._id.toString();
+      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
 
-    res.json({ success: true, message: "File deleted successfully" });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+      if (!isUploader && !isAdmin) {
+        return res
+          .status(403)
+          .json({ message: "Unauthorized to delete this file." });
+      }
+
+      await GroupFile.findByIdAndDelete(file._id);
+
+      res.json({ success: true, message: "File deleted successfully" });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
+    }
+  },
+);
 
 // ==========================================
 // 4. EXISTING GROUP LOGIC
@@ -221,15 +282,40 @@ router.get("/my-groups", verifyToken, async (req, res) => {
   }
 });
 
-// Toggle Admin
+// Toggle Admin (Blocks non-member takeover & non-member promotion)
 router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
   try {
     const { targetUserId } = req.body;
+    if (!targetUserId) {
+      return res.status(400).json({ message: "targetUserId is required." });
+    }
+
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: "Group not found" });
 
-    const amIAdmin = isUserAdmin(group, req.user._id);
-    if (!amIAdmin && (!group.admins || group.admins.length > 0)) {
+    const amIMember = isUserMember(group, req.user._id);
+    if (!amIMember && !req.user.isAdmin) {
+      return res
+        .status(403)
+        .json({ message: "Only group members can manage this group." });
+    }
+
+    if (!isUserMember(group, targetUserId)) {
+      return res
+        .status(400)
+        .json({ message: "Target user is not a member of this group." });
+    }
+
+    const amIAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
+    const hasNoAdmins = !group.admins || group.admins.length === 0;
+
+    // Allow claiming admin ONLY if the group has no admins AND the caller is claiming for themselves
+    const isValidSelfClaim =
+      hasNoAdmins &&
+      amIMember &&
+      targetUserId.toString() === req.user._id.toString();
+
+    if (!amIAdmin && !isValidSelfClaim) {
       return res
         .status(403)
         .json({ message: "Only Group Admins can do this." });
@@ -237,20 +323,40 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
 
     if (!group.admins) group.admins = [];
     const strAdmins = group.admins.map((id) => id.toString());
-    const index = strAdmins.indexOf(targetUserId);
+    const index = strAdmins.indexOf(targetUserId.toString());
     let isAdminNow = false;
 
     if (index === -1) {
-      group.admins.push(targetUserId);
-      isAdminNow = true;
+      if (isValidSelfClaim) {
+        // Atomic guard against two members claiming simultaneously
+        const claimed = await Group.findOneAndUpdate(
+          { _id: group._id, admins: { $size: 0 } },
+          { $addToSet: { admins: targetUserId } },
+          { new: true },
+        );
+        if (!claimed) {
+          return res
+            .status(409)
+            .json({ message: "This group already has an admin." });
+        }
+        isAdminNow = true;
+      } else {
+        group.admins.push(targetUserId);
+        isAdminNow = true;
+        await group.save();
+      }
     } else {
+      if (group.admins.length <= 1 && !req.user.isAdmin) {
+        return res
+          .status(400)
+          .json({ message: "Cannot dismiss the last remaining group admin." });
+      }
       const actualIndex = group.admins.findIndex(
-        (id) => id.toString() === targetUserId,
+        (id) => id.toString() === targetUserId.toString(),
       );
       if (actualIndex !== -1) group.admins.splice(actualIndex, 1);
+      await group.save();
     }
-
-    await group.save();
 
     // ✅ NOTIFY USER
     try {
@@ -324,20 +430,25 @@ router.put("/:groupId/remove-member", verifyToken, async (req, res) => {
 });
 
 // Get Notices
-router.get("/:groupId/notices", verifyToken, async (req, res) => {
-  try {
-    const group = await Group.findById(req.params.groupId)
-      .select("notices")
-      .populate("notices.postedBy", "email");
-    if (!group) return res.status(404).json({ message: "Group not found" });
-    const sortedNotices = group.notices.sort(
-      (a, b) => b.createdAt - a.createdAt,
-    );
-    res.json({ success: true, data: sortedNotices });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+router.get(
+  "/:groupId/notices",
+  verifyToken,
+  verifyGroupMember,
+  async (req, res) => {
+    try {
+      const group = await Group.findById(req.params.groupId)
+        .select("notices")
+        .populate("notices.postedBy", "email");
+      if (!group) return res.status(404).json({ message: "Group not found" });
+      const sortedNotices = group.notices.sort(
+        (a, b) => b.createdAt - a.createdAt,
+      );
+      res.json({ success: true, data: sortedNotices });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
+    }
+  },
+);
 
 // Post Notice
 router.post("/:groupId/notices", verifyToken, async (req, res) => {

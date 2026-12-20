@@ -1,5 +1,14 @@
 const router = require("express").Router();
 const mongoose = require("mongoose");
+const rateLimit = require("express-rate-limit");
+
+const verifyIdLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: { message: "Too many verification requests. Please try again later." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const UserSettings = require("../models/UserSettings");
@@ -47,13 +56,13 @@ router.get("/", verifyToken, async (req, res) => {
     }
 
     // Search Logic (Profile Text Search)
-    if (search) {
-      const isYear = !isNaN(search);
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
+      const isYear = /^\d{4}$/.test(trimmedSearch);
       if (isYear) {
-        profileMatch.yearOfAttendance = Number(search);
+        profileMatch.yearOfAttendance = Number(trimmedSearch);
       } else {
-        const sanitizedSearch = escapeRegex(search);
-        profileMatch.$text = { $search: sanitizedSearch };
+        profileMatch.$text = { $search: trimmedSearch };
       }
     }
 
@@ -236,36 +245,64 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
       },
       { $unwind: "$settings" },
 
-      // Calculate scores
+      // Calculate scores (guarded against null/empty fields)
       {
         $addFields: {
-          industryMatch: {
-            $cond: [{ $eq: [{ $toLower: "$industry" }, userIndustry] }, 10, 0],
-          },
-          programmeMatch: {
-            $cond: [
-              { $eq: ["$programmeTitle", currentProfile.programmeTitle] },
-              1,
-              0,
-            ],
-          },
-          yearMatch: {
-            $cond: [
-              { $eq: ["$yearOfAttendance", currentProfile.yearOfAttendance] },
-              1,
-              0,
-            ],
-          },
-          skillMatch: {
-            $multiply: [
-              {
-                $size: {
-                  $setIntersection: [{ $ifNull: ["$skills", []] }, userSkills],
-                },
-              },
-              2,
-            ],
-          },
+          industryMatch: userIndustry
+            ? {
+                $cond: [
+                  {
+                    $eq: [
+                      { $toLower: { $ifNull: ["$industry", ""] } },
+                      userIndustry,
+                    ],
+                  },
+                  10,
+                  0,
+                ],
+              }
+            : 0,
+          programmeMatch:
+            currentProfile.programmeTitle &&
+            currentProfile.programmeTitle.trim() !== ""
+              ? {
+                  $cond: [
+                    { $eq: ["$programmeTitle", currentProfile.programmeTitle] },
+                    3,
+                    0,
+                  ],
+                }
+              : 0,
+          yearMatch: currentProfile.yearOfAttendance
+            ? {
+                $cond: [
+                  {
+                    $eq: [
+                      "$yearOfAttendance",
+                      currentProfile.yearOfAttendance,
+                    ],
+                  },
+                  2,
+                  0,
+                ],
+              }
+            : 0,
+          skillMatch:
+            userSkills.length > 0
+              ? {
+                  $multiply: [
+                    {
+                      $size: {
+                        $setIntersection: [
+                          { $ifNull: ["$skills", []] },
+                          userSkills,
+                        ],
+                      },
+                    },
+                    2,
+                  ],
+                }
+              : 0,
         },
       },
       {
@@ -381,7 +418,8 @@ router.get("/near-me", verifyToken, async (req, res) => {
     const { city } = req.query;
 
     const currentProfile = await UserProfile.findOne({ userId: currentUserId });
-    const targetLocation = city || currentProfile.city || currentProfile.state;
+    const targetLocation =
+      city || currentProfile?.city || currentProfile?.state;
 
     if (!targetLocation) {
       return res.json({
@@ -460,14 +498,17 @@ router.get("/recommendations", verifyToken, async (req, res) => {
       return res.status(404).json({ message: "Profile not found" });
 
     const { yearOfAttendance, programmeTitle } = currentProfile;
+    const orConditions = [];
+    if (yearOfAttendance) orConditions.push({ yearOfAttendance });
+    if (programmeTitle && programmeTitle.trim() !== "") {
+      orConditions.push({ programmeTitle });
+    }
+
+    const recMatch = { userId: { $ne: currentUserId } };
+    if (orConditions.length > 0) recMatch.$or = orConditions;
 
     const matches = await UserProfile.aggregate([
-      {
-        $match: {
-          userId: { $ne: currentUserId },
-          $or: [{ yearOfAttendance }, { programmeTitle }],
-        },
-      },
+      { $match: recMatch },
       {
         $lookup: {
           from: "userauths",
@@ -613,6 +654,10 @@ router.get("/celebrations", verifyToken, async (req, res) => {
 // =========================================================
 router.get("/:userId", verifyToken, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.userId)) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
+
     const [auth, profile, settings] = await Promise.all([
       UserAuth.findById(req.params.userId).select(
         "email isOnline lastSeen isVerified",
@@ -624,14 +669,20 @@ router.get("/:userId", verifyToken, async (req, res) => {
     if (!profile || !auth)
       return res.status(404).json({ message: "User not found" });
 
+    const profileObj = profile.toObject();
+    const settingsObj = settings ? settings.toObject() : {};
+    delete profileObj._id;
+    delete settingsObj._id;
+
     const fullDetails = {
+      ...profileObj,
+      ...settingsObj,
       _id: auth._id,
+      userId: auth._id,
       email: auth.email,
       isOnline: auth.isOnline,
       lastSeen: auth.lastSeen,
       isVerified: auth.isVerified,
-      ...profile.toObject(),
-      ...settings?.toObject(),
     };
 
     res.json({ success: true, data: fullDetails });
@@ -643,10 +694,13 @@ router.get("/:userId", verifyToken, async (req, res) => {
 // =========================================================
 // 7. VERIFICATION ENDPOINT (PUBLIC)
 // =========================================================
-router.get("/verify/:id", async (req, res) => {
+router.get("/verify/:id", verifyIdLimiter, async (req, res) => {
   try {
     const { id } = req.params;
-    const formattedId = id.replace(/-/g, "/");
+    // Only convert the first two hyphens (ASC-YYYY-XXXX) so fallback suffixes like FB-1234 stay intact
+    const formattedId = decodeURIComponent(id)
+      .trim()
+      .replace(/^([^-]+)-([^-]+)-/, "$1/$2/");
 
     const profile = await UserProfile.findOne({ alumniId: formattedId });
     if (!profile) return res.status(404).json({ message: "ID not found" });

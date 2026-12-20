@@ -11,8 +11,12 @@ const Notification = require("../models/Notification");
 const Event = require("../models/Event");
 const Programme = require("../models/Programme");
 const UpdatePost = require("../models/UpdatePost");
-const jwt = require("jsonwebtoken");
 const Joi = require("joi");
+const verifyToken = require("./verifyToken");
+const {
+  verifyAdmin: checkAdmin,
+  verifyEditor: checkEditor,
+} = require("./verifyAdmin");
 
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
@@ -32,47 +36,15 @@ const {
   sendBroadcastNotification,
   sendPersonalNotification,
 } = require("../utils/notificationHandler");
+const { generateAlumniId } = require("../utils/idGenerator");
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // ==========================================
-// 🛡️ MIDDLEWARE
+// 🛡️ MIDDLEWARE (Live DB-backed via verifyToken)
 // ==========================================
-const verifyAdmin = (req, res, next) => {
-  const token = req.header("auth-token");
-  if (!token) return res.status(401).json({ message: "Access Denied" });
-
-  try {
-    const verified = jwt.verify(token, process.env.JWT_SECRET);
-    if (!verified.isAdmin) {
-      return res.status(403).json({ message: "Admin privileges required." });
-    }
-    req.user = verified;
-    next();
-  } catch (err) {
-    res.status(400).json({ message: "Invalid Token" });
-  }
-};
-
-const verifyEditor = (req, res, next) => {
-  const token = req.header("auth-token");
-  if (!token) return res.status(401).json({ message: "Access Denied" });
-
-  try {
-    const verified = jwt.verify(token, process.env.JWT_SECRET);
-    if (!verified.isAdmin)
-      return res.status(403).json({ message: "Admin access required" });
-
-    if (!verified.canEdit) {
-      return res
-        .status(403)
-        .json({ message: "View Only: You do not have permission to edit." });
-    }
-
-    req.user = verified;
-    next();
-  } catch (err) {
-    res.status(400).json({ message: "Invalid Token" });
-  }
-};
+const verifyAdmin = [verifyToken, checkAdmin];
+const verifyEditor = [verifyToken, checkEditor];
 
 // ==========================================
 // 🛡️ VALIDATION SCHEMAS
@@ -114,19 +86,18 @@ const programmeSchema = Joi.object({
 // ==========================================
 router.get("/stats", verifyAdmin, async (req, res) => {
   try {
-    const [userCount, eventCount, progCount, progInterestCount, updatesCount] =
-      await Promise.all([
-        UserAuth.countDocuments(),
-        Event.countDocuments(),
-        Programme.countDocuments(),
-        UpdatePost.countDocuments(),
-      ]);
+    const [userCount, eventCount, progCount, updatesCount] = await Promise.all([
+      UserAuth.countDocuments(),
+      Event.countDocuments(),
+      Programme.countDocuments(),
+      UpdatePost.countDocuments(),
+    ]);
 
     res.json({
       users: userCount,
       events: eventCount,
       programmes: progCount,
-      totalRegistrations: progInterestCount,
+      totalRegistrations: 0,
       updates: updatesCount,
     });
   } catch (err) {
@@ -139,19 +110,20 @@ router.get("/stats", verifyAdmin, async (req, res) => {
 // ==========================================
 router.get("/users", verifyAdmin, async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
-    const search = req.query.search || "";
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const search = (req.query.search || "").trim();
     const skip = (page - 1) * limit;
 
     let matchQuery = {};
     if (search) {
+      const safeSearch = escapeRegex(search);
       matchQuery = {
         $or: [
-          { "profile.fullName": { $regex: search, $options: "i" } },
-          { email: { $regex: search, $options: "i" } },
-          { "profile.alumniId": { $regex: search, $options: "i" } },
-          { "profile.programmeTitle": { $regex: search, $options: "i" } },
+          { "profile.fullName": { $regex: safeSearch, $options: "i" } },
+          { email: { $regex: safeSearch, $options: "i" } },
+          { "profile.alumniId": { $regex: safeSearch, $options: "i" } },
+          { "profile.programmeTitle": { $regex: safeSearch, $options: "i" } },
         ],
       };
     }
@@ -165,7 +137,7 @@ router.get("/users", verifyAdmin, async (req, res) => {
           as: "profile",
         },
       },
-      { $unwind: "$profile" },
+      { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
       {
         $lookup: {
           from: "usersettings",
@@ -174,7 +146,7 @@ router.get("/users", verifyAdmin, async (req, res) => {
           as: "settings",
         },
       },
-      { $unwind: "$settings" },
+      { $unwind: { path: "$settings", preserveNullAndEmptyArrays: true } },
       { $match: matchQuery },
       { $sort: { isAdmin: -1, createdAt: -1 } },
       { $skip: skip },
@@ -182,6 +154,10 @@ router.get("/users", verifyAdmin, async (req, res) => {
       {
         $project: {
           password: 0,
+          refreshTokens: 0,
+          fcmTokens: 0,
+          resetPasswordToken: 0,
+          resetPasswordExpires: 0,
           "profile._id": 0,
           "settings._id": 0,
         },
@@ -206,7 +182,7 @@ router.get("/users", verifyAdmin, async (req, res) => {
           as: "profile",
         },
       },
-      { $unwind: "$profile" },
+      { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
       { $match: matchQuery },
       { $count: "total" },
     ]);
@@ -221,12 +197,20 @@ router.get("/users", verifyAdmin, async (req, res) => {
 router.delete("/users/:id", verifyEditor, async (req, res) => {
   try {
     const userId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
+    if (userId === req.user._id) {
+      return res
+        .status(400)
+        .json({ message: "You cannot delete your own admin account." });
+    }
 
     await Promise.all([
       UserAuth.findByIdAndDelete(userId),
       UserProfile.findOneAndDelete({ userId: userId }),
       UserSettings.findOneAndDelete({ userId: userId }),
-      Notification.deleteMany({ userId: userId }),
+      Notification.deleteMany({ recipientId: userId }),
       Message.deleteMany({ sender: userId }),
     ]);
 
@@ -240,7 +224,18 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
 
 router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
+    if (req.params.id === req.user._id) {
+      return res
+        .status(400)
+        .json({ message: "You cannot modify your own edit permissions." });
+    }
+
     const userAuth = await UserAuth.findById(req.params.id);
+    if (!userAuth) return res.status(404).json({ message: "User not found." });
+
     userAuth.canEdit = !userAuth.canEdit;
     await userAuth.save();
     res.json({
@@ -253,7 +248,18 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
 
 router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
+    if (req.params.id === req.user._id) {
+      return res
+        .status(400)
+        .json({ message: "You cannot revoke your own admin access." });
+    }
+
     const userAuth = await UserAuth.findById(req.params.id);
+    if (!userAuth) return res.status(404).json({ message: "User not found." });
+
     userAuth.isAdmin = !userAuth.isAdmin;
     if (!userAuth.isAdmin) userAuth.canEdit = false;
     await userAuth.save();
@@ -277,23 +283,12 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
 
     if (!userProfile.alumniId) {
       const targetYear = userProfile.yearOfAttendance
-        ? userProfile.yearOfAttendance.toString()
-        : new Date().getFullYear().toString();
-      const regex = new RegExp(`ASC/${targetYear}/`);
-      const lastUser = await UserProfile.findOne({
-        alumniId: { $regex: regex },
-      }).sort({ _id: -1 });
-
-      let nextNum = 1;
-      if (lastUser && lastUser.alumniId) {
-        const parts = lastUser.alumniId.split("/");
-        const lastNum = parseInt(parts[parts.length - 1]);
-        if (!isNaN(lastNum)) nextNum = lastNum + 1;
-      }
-      const paddedNum = nextNum.toString().padStart(4, "0");
-      userProfile.alumniId = `ASC/${targetYear}/${paddedNum}`;
-      if (!userProfile.yearOfAttendance)
+        ? Number(userProfile.yearOfAttendance)
+        : new Date().getFullYear();
+      userProfile.alumniId = await generateAlumniId(targetYear);
+      if (!userProfile.yearOfAttendance) {
         userProfile.yearOfAttendance = targetYear;
+      }
     }
 
     userAuth.isVerified = true;
@@ -399,11 +394,11 @@ router.delete("/events/:id", verifyEditor, async (req, res) => {
 
 router.get("/programmes", async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
-    const search = req.query.search || "";
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const search = (req.query.search || "").trim();
     let query = search
-      ? { $or: [{ title: { $regex: search, $options: "i" } }] }
+      ? { $or: [{ title: { $regex: escapeRegex(search), $options: "i" } }] }
       : {};
 
     const skip = (page - 1) * limit;
@@ -534,27 +529,19 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
     if (!profile)
       return res.status(404).json({ message: "User Profile not found" });
 
-    const targetYear = year
-      ? year.toString()
-      : new Date().getFullYear().toString();
-    const regex = new RegExp(`ASC/${targetYear}/`);
-    const lastUser = await UserProfile.findOne({
-      alumniId: { $regex: regex },
-    }).sort({ _id: -1 });
-
-    let nextNum = 1;
-    if (lastUser && lastUser.alumniId) {
-      const parts = lastUser.alumniId.split("/");
-      const lastNum = parseInt(parts[parts.length - 1]);
-      if (!isNaN(lastNum)) nextNum = lastNum + 1;
+    const parsedYear = year ? Number(year) : new Date().getFullYear();
+    const currentYear = new Date().getFullYear();
+    if (isNaN(parsedYear) || parsedYear < 1973 || parsedYear > currentYear) {
+      return res
+        .status(400)
+        .json({ message: `Year must be between 1973 and ${currentYear}.` });
     }
-    const paddedNum = nextNum.toString().padStart(4, "0");
 
-    profile.alumniId = `ASC/${targetYear}/${paddedNum}`;
-    profile.yearOfAttendance = targetYear;
+    profile.alumniId = await generateAlumniId(parsedYear);
+    profile.yearOfAttendance = parsedYear;
     await profile.save();
 
-    res.json({ message: "ID Fixed Successfully!" });
+    res.json({ message: "ID Fixed Successfully!", alumniId: profile.alumniId });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

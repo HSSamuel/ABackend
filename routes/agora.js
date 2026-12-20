@@ -1,9 +1,18 @@
 const express = require("express");
+const rateLimit = require("express-rate-limit");
 const router = express.Router();
 const verify = require("./verifyToken"); // Ensures only logged-in users can get tokens
 const { generateToken } = require("../controllers/agoraController");
 
+const agoraTokenLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  message: { error: "Too many call token requests. Please try again shortly." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // POST /api/agora/token
-router.post("/token", verify, generateToken);
+router.post("/token", verify, agoraTokenLimiter, generateToken);
 
 module.exports = router;

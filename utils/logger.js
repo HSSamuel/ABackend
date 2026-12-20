@@ -2,53 +2,58 @@ const winston = require("winston");
 const path = require("path");
 const fs = require("fs");
 
-// Ensure logs directory exists
+// Ensure logs directory exists safely
 const logDir = path.join(__dirname, "../logs");
 if (!fs.existsSync(logDir)) {
-  fs.mkdirSync(logDir);
+  fs.mkdirSync(logDir, { recursive: true });
 }
 
-// Define log format
 const logFormat = winston.format.printf(
   ({ level, message, timestamp, stack }) => {
     return `${timestamp} [${level.toUpperCase()}]: ${stack || message}`;
-  }
+  },
 );
 
+const fileRotationOptions = {
+  maxsize: 5 * 1024 * 1024, // 5 MB max per log file
+  maxFiles: 3,
+  tailable: true,
+};
+
 const logger = winston.createLogger({
-  level: "info",
+  level: process.env.LOG_LEVEL || "info",
   format: winston.format.combine(
     winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss" }),
     winston.format.errors({ stack: true }),
-    winston.format.json()
+    winston.format.json(),
   ),
-  // Catch global crashes
   exceptionHandlers: [
     new winston.transports.File({
       filename: path.join(logDir, "exceptions.log"),
+      ...fileRotationOptions,
     }),
   ],
   rejectionHandlers: [
     new winston.transports.File({
       filename: path.join(logDir, "rejections.log"),
+      ...fileRotationOptions,
     }),
   ],
   transports: [
-    // 1. Write to file (Good for backups)
     new winston.transports.File({
       filename: path.join(logDir, "error.log"),
       level: "error",
+      ...fileRotationOptions,
     }),
     new winston.transports.File({
       filename: path.join(logDir, "combined.log"),
+      ...fileRotationOptions,
     }),
-
-    // 2. ✅ WRITE TO CONSOLE ALWAYS (Required for Render/Netlify/Heroku)
     new winston.transports.Console({
       format: winston.format.combine(
         winston.format.colorize(),
         winston.format.simple(),
-        logFormat
+        logFormat,
       ),
     }),
   ],

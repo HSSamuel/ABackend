@@ -1,7 +1,7 @@
+require("dotenv").config();
 const path = require("path");
 const express = require("express");
 const mongoose = require("mongoose");
-const dotenv = require("dotenv");
 const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
@@ -11,10 +11,9 @@ const swaggerJsDoc = require("swagger-jsdoc");
 const swaggerUi = require("swagger-ui-express");
 const http = require("http");
 
-const UserAuth = require("./models/UserAuth");
-const CallLog = require("./models/CallLog");
 const validateEnv = require("./utils/validateEnv");
 const errorHandler = require("./utils/errorMiddleware");
+const AppError = require("./utils/AppError");
 const logger = require("./utils/logger");
 
 const { initializeSocket, closeSocket } = require("./services/socketService");
@@ -91,8 +90,10 @@ const swaggerOptions = {
   },
   apis: [path.join(__dirname, "routes", "*.js")],
 };
-const swaggerDocs = swaggerJsDoc(swaggerOptions);
-app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
+if (process.env.NODE_ENV !== "production") {
+  const swaggerDocs = swaggerJsDoc(swaggerOptions);
+  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
+}
 
 // ==========================================
 // 2. CONFIGURATION & ROUTES
@@ -131,7 +132,7 @@ app.use(
         return callback(null, true);
       } else {
         logger.warn(`🚫 Blocked CORS request from: ${origin}`);
-        return callback(new Error("Not allowed by CORS"));
+        return callback(new AppError("Not allowed by CORS", 403));
       }
     },
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -143,7 +144,10 @@ app.use(
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-const ioPromise = initializeSocket(server);
+const ioPromise = initializeSocket(server, allowedOrigins).catch((err) => {
+  logger.error("❌ Socket initialization failed:", err);
+  return null;
+});
 
 app.use(async (req, res, next) => {
   req.io = await ioPromise;
@@ -153,8 +157,11 @@ app.use(async (req, res, next) => {
 // ==========================================
 // 3. ROUTES
 // ==========================================
+app.get("/", (req, res) => {
+  res.status(200).send("ASCON Server is Awake! 🚀");
+});
+
 app.use("/api/", apiLimiter);
-app.use("/api/auth", authLimiter);
 app.use("/api/auth", require("./routes/auth"));
 app.use("/api/directory", require("./routes/directory"));
 app.use("/api/admin", require("./routes/admin"));
@@ -167,6 +174,7 @@ app.use("/api/polls", require("./routes/polls"));
 app.use("/api/groups", require("./routes/groups"));
 app.use("/api/calls", require("./routes/callLogs"));
 app.use("/api/agora", require("./routes/agora"));
+app.use("/api/documents", require("./routes/documents"));
 app.use("/api/config", configRoutes);
 
 app.use(errorHandler);
@@ -185,22 +193,24 @@ mongoose
 
     runWeeklySmartMatch();
 
-    app.get("/", (req, res) => {
-      res.status(200).send("ASCON Server is Awake! 🚀");
-    });
-
     server.listen(PORT, () => {
       logger.info(`🚀 Server is running on port ${PORT}`);
     });
   })
   .catch((err) => {
     logger.error("❌ Database Connection Failed:", err);
+    process.exit(1);
   });
 
 // ==========================================
 // 5. GRACEFUL SHUTDOWN HANDLING
 // ==========================================
+let isShuttingDown = false;
+
 const gracefulShutdown = async (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+
   logger.info(`\n⚠️ ${signal} received. Initiating graceful shutdown...`);
 
   server.close(async () => {
@@ -227,7 +237,7 @@ const gracefulShutdown = async (signal) => {
   setTimeout(() => {
     logger.error("⏳ Graceful shutdown timed out. Forcing exit.");
     process.exit(1);
-  }, 10000);
+  }, 10000).unref();
 };
 
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));

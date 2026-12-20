@@ -1,8 +1,4 @@
 const Counter = require("../models/Counter");
-// User model is no longer needed for the unsafe check, but kept if you need it elsewhere.
-// If not used elsewhere in this file, you can remove it.
-const UserAuth = require("../models/UserAuth");
-const UserProfile = require("../models/UserProfile");
 const crypto = require("crypto");
 const logger = require("./logger");
 
@@ -40,7 +36,7 @@ async function generateAlumniId(year) {
   const timestamp = Date.now().toString().slice(-6);
   const randomSuffix = crypto.randomBytes(2).toString("hex").toUpperCase();
   logger.error("🚨 ID Generation Failed 3 times. Using Fallback ID.");
-  return `ASC/${targetYear}/FB-${timestamp}${randomSuffix}`;
+  return `ASC/${targetYear}/FALLBACK-${timestamp}${randomSuffix}`;
 }
 
 module.exports = { generateAlumniId };

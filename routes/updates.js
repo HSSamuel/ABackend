@@ -1,19 +1,48 @@
 const router = require("express").Router();
 const mongoose = require("mongoose");
+const rateLimit = require("express-rate-limit");
+const multer = require("multer");
+const { CloudinaryStorage } = require("multer-storage-cloudinary");
+const cloudinary = require("../config/cloudinary").cloudinary;
 const UpdatePost = require("../models/UpdatePost");
 const UserProfile = require("../models/UserProfile");
-const UserAuth = require("../models/UserAuth"); // ✅ Added to fetch online status
+const UserAuth = require("../models/UserAuth");
 const verifyToken = require("./verifyToken");
-const upload = require("../config/cloudinary");
 const {
   sendPersonalNotification,
   sendBroadcastNotification,
 } = require("../utils/notificationHandler");
 
+const updatesStorage = new CloudinaryStorage({
+  cloudinary: cloudinary,
+  params: {
+    folder: "ascon_updates",
+    allowed_formats: ["jpg", "png", "jpeg", "webp"],
+  },
+});
+
+const upload = multer({
+  storage: updatesStorage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB per image
+});
+
+const postCreateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  message: { message: "You are posting too quickly. Please wait a moment." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // =========================================================
 // 1. CREATE A NEW UPDATE (Text + Multiple Images)
 // =========================================================
-router.post("/", verifyToken, upload.array("media", 5), async (req, res) => {
+router.post(
+  "/",
+  verifyToken,
+  postCreateLimiter,
+  upload.array("media", 5),
+  async (req, res) => {
   try {
     const { text } = req.body;
     let mediaUrls = [];
@@ -27,48 +56,52 @@ router.post("/", verifyToken, upload.array("media", 5), async (req, res) => {
       mediaType = "image";
     }
 
-    if (!text && mediaUrls.length === 0) {
+    const cleanText = typeof text === "string" ? text.trim() : "";
+    if (!cleanText && mediaUrls.length === 0) {
       return res.status(400).json({ message: "Post cannot be empty." });
     }
 
     const newPost = new UpdatePost({
       authorId: req.user._id,
-      text: text || "",
+      text: cleanText,
       mediaUrl,
-      mediaUrls, // ✅ Save the array
+      mediaUrls,
       mediaType,
     });
 
     const savedPost = await newPost.save();
     const authorProfile = await UserProfile.findOne({ userId: req.user._id });
-
     const authorName = authorProfile?.fullName || "A member";
 
-    // ✅ FIX: Trigger the broadcast notification to all users
-    try {
-      let previewText = "shared a new update.";
-      if (text) {
-        previewText =
-          text.length > 40 ? `"${text.substring(0, 40)}..."` : `"${text}"`;
-      } else if (mediaUrls.length > 0) {
-        previewText = "shared a new photo.";
-      }
+    // Only broadcast globally for admin announcements to avoid platform-wide push spam
+    if (req.user.isAdmin) {
+      try {
+        let previewText = "shared a new update.";
+        if (cleanText) {
+          previewText =
+            cleanText.length > 40
+              ? `"${cleanText.substring(0, 40)}..."`
+              : `"${cleanText}"`;
+        } else if (mediaUrls.length > 0) {
+          previewText = "shared a new photo.";
+        }
 
-      await sendBroadcastNotification(
-        "New Update",
-        `${authorName} ${previewText}`,
-        {
-          type: "new_update",
-          route: "updates",
-          id: savedPost._id.toString(),
-        },
-        authorProfile?.profilePicture || "",
-      );
-    } catch (notifyError) {
-      console.error(
-        "Failed to broadcast new update notification:",
-        notifyError.message,
-      );
+        await sendBroadcastNotification(
+          "New Update",
+          `${authorName} ${previewText}`,
+          {
+            type: "new_update",
+            route: "updates",
+            id: savedPost._id.toString(),
+          },
+          authorProfile?.profilePicture || "",
+        );
+      } catch (notifyError) {
+        console.error(
+          "Failed to broadcast new update notification:",
+          notifyError.message,
+        );
+      }
     }
 
     res.status(201).json({
@@ -76,6 +109,7 @@ router.post("/", verifyToken, upload.array("media", 5), async (req, res) => {
       data: {
         ...savedPost.toObject(),
         author: {
+          _id: req.user._id,
           fullName: authorName,
           profilePicture: authorProfile?.profilePicture || "",
           jobTitle: authorProfile?.jobTitle || "Member",
@@ -136,7 +170,13 @@ router.get("/", verifyToken, async (req, res) => {
 // =========================================================
 router.get("/:id", verifyToken, async (req, res) => {
   try {
-    const post = await UpdatePost.findById(req.params.id).lean();
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
+    const post = await UpdatePost.findOne({
+      _id: req.params.id,
+      isBlocked: false,
+    }).lean();
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     // 1. Fetch Post Author
@@ -170,6 +210,7 @@ router.get("/:id", verifyToken, async (req, res) => {
     const detailedPost = {
       ...post,
       author: {
+        _id: post.authorId,
         fullName: postAuthor?.fullName || "Unknown",
         profilePicture: postAuthor?.profilePicture || "",
         jobTitle: postAuthor?.jobTitle || "Member",
@@ -208,40 +249,48 @@ router.get("/:id", verifyToken, async (req, res) => {
 // =========================================================
 router.put("/:id/like", verifyToken, async (req, res) => {
   try {
-    const post = await UpdatePost.findById(req.params.id);
-    if (!post) return res.status(404).json({ message: "Post not found" });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
 
     const userId = req.user._id;
-    const hasLiked = post.likes.includes(userId);
+    const post = await UpdatePost.findOne({
+      _id: req.params.id,
+      isBlocked: false,
+    }).select("authorId likes");
+    if (!post) return res.status(404).json({ message: "Post not found" });
 
-    if (hasLiked) {
-      post.likes = post.likes.filter(
-        (id) => id.toString() !== userId.toString(),
-      );
-    } else {
-      post.likes.push(userId);
+    const hasLiked = post.likes.some(
+      (id) => id.toString() === userId.toString(),
+    );
 
-      if (post.authorId.toString() !== userId) {
-        try {
-          const likerProfile = await UserProfile.findOne({ userId });
-          const likerName = likerProfile ? likerProfile.fullName : "Someone";
+    const updatedPost = await UpdatePost.findByIdAndUpdate(
+      req.params.id,
+      hasLiked
+        ? { $pull: { likes: userId } }
+        : { $addToSet: { likes: userId } },
+      { new: true },
+    ).select("likes");
 
-          await sendPersonalNotification(
-            post.authorId.toString(),
-            "New Like ❤️",
-            `${likerName} liked your post.`,
-            { type: "post_like", postId: post._id.toString() },
-          );
-        } catch (e) {
-          console.error("Like notification failed", e);
-        }
+    if (!hasLiked && post.authorId.toString() !== userId.toString()) {
+      try {
+        const likerProfile = await UserProfile.findOne({ userId });
+        const likerName = likerProfile ? likerProfile.fullName : "Someone";
+
+        await sendPersonalNotification(
+          post.authorId.toString(),
+          "New Like ❤️",
+          `${likerName} liked your post.`,
+          { type: "post_like", postId: post._id.toString() },
+        );
+      } catch (e) {
+        console.error("Like notification failed", e);
       }
     }
 
-    await post.save();
     res.status(200).json({
       success: true,
-      likesCount: post.likes.length,
+      likesCount: updatedPost ? updatedPost.likes.length : post.likes.length,
       isLikedByMe: !hasLiked,
     });
   } catch (err) {
@@ -250,11 +299,17 @@ router.put("/:id/like", verifyToken, async (req, res) => {
 });
 
 // =========================================================
-// ✅ GET POST LIKERS (With Online Status)
+// GET POST LIKERS (With Online Status)
 // =========================================================
 router.get("/:id/likes", verifyToken, async (req, res) => {
   try {
-    const post = await UpdatePost.findById(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
+    const post = await UpdatePost.findOne({
+      _id: req.params.id,
+      isBlocked: false,
+    });
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     // Fetch Profiles and Auth Status in parallel
@@ -294,30 +349,44 @@ router.get("/:id/likes", verifyToken, async (req, res) => {
 // =========================================================
 router.post("/:id/comment", verifyToken, async (req, res) => {
   try {
-    const { text } = req.body;
-    if (!text)
-      return res.status(404).json({ message: "Comment cannot be empty" });
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
 
-    const post = await UpdatePost.findById(req.params.id);
+    const cleanText = typeof req.body.text === "string" ? req.body.text.trim() : "";
+    if (!cleanText) {
+      return res.status(400).json({ message: "Comment cannot be empty" });
+    }
+    if (cleanText.length > 500) {
+      return res
+        .status(400)
+        .json({ message: "Comment cannot exceed 500 characters" });
+    }
+
+    const post = await UpdatePost.findOne({
+      _id: req.params.id,
+      isBlocked: false,
+    });
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     const newComment = {
       userId: req.user._id,
-      text,
+      text: cleanText,
       createdAt: new Date(),
     };
 
     post.comments.push(newComment);
     await post.save();
 
-    // Fetch author details immediately to return to UI
-    const profile = await UserProfile.findOne({ userId: req.user._id });
-    const auth = await UserAuth.findById(req.user._id).select("isOnline");
+    const [profile, auth] = await Promise.all([
+      UserProfile.findOne({ userId: req.user._id }),
+      UserAuth.findById(req.user._id).select("isOnline"),
+    ]);
 
     if (post.authorId.toString() !== req.user._id.toString()) {
       const commenterName = profile ? profile.fullName : "Someone";
       const commentPreview =
-        text.length > 50 ? text.substring(0, 50) + "..." : text;
+        cleanText.length > 50 ? cleanText.substring(0, 50) + "..." : cleanText;
 
       try {
         await sendPersonalNotification(
@@ -347,7 +416,7 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
           _id: req.user._id,
           fullName: profile?.fullName || "Me",
           profilePicture: profile?.profilePicture || "",
-          isOnline: auth?.isOnline || true, // Since they just posted, likely online
+          isOnline: Boolean(auth?.isOnline),
         },
       },
     });
@@ -403,7 +472,12 @@ router.put("/:id/comments/:commentId", verifyToken, async (req, res) => {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
-    comment.text = text;
+    const cleanText = typeof text === "string" ? text.trim() : "";
+    if (!cleanText) {
+      return res.status(400).json({ message: "Comment cannot be empty" });
+    }
+
+    comment.text = cleanText;
     await post.save();
 
     res.json({ success: true, message: "Comment updated" });

@@ -14,30 +14,72 @@ const {
 
 const verifyToken = require("./verifyToken");
 
-// Strict rate limiter for password resets (Max 3 attempts per hour per IP)
 const passwordResetLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   max: 3,
   message: {
-    error:
+    message:
       "Too many password reset requests from this IP, please try again after an hour.",
   },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  message: {
+    message: "Too many login attempts. Please try again after 15 minutes.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  message: {
+    message: "Too many registration attempts. Please try again in an hour.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: {
+    message: "Too many token refresh requests. Please try again shortly.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const resetExecuteLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  message: {
+    message: "Too many password reset attempts. Please try again later.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
 });
 
 // ==========================================
 // 🔓 PUBLIC ROUTES (No Token Required)
 // ==========================================
-// ✅ UPDATED: Added upload.single() to process the multipart image payload
-router.post("/register", upload.single("profilePicture"), register);
+router.post(
+  "/register",
+  registerLimiter,
+  upload.single("profilePicture"),
+  register,
+);
 
-router.post("/login", login);
-router.post("/google", googleLogin);
-router.post("/refresh", refreshToken);
-
-// Apply the limiter to the public forgot-password route
+router.post("/login", loginLimiter, login);
+router.post("/google", loginLimiter, googleLogin);
+router.post("/refresh", refreshLimiter, refreshToken);
 router.post("/forgot-password", passwordResetLimiter, forgotPassword);
-
-router.post("/reset-password", resetPassword);
+router.post("/reset-password", resetExecuteLimiter, resetPassword);
 
 // ==========================================
 // 🔒 PROTECTED ROUTES (Token Required)
@@ -45,18 +87,18 @@ router.post("/reset-password", resetPassword);
 router.post("/logout", verifyToken, logout);
 
 // ==========================================
-// 🔓 APP VERSION CONFIGURATION (Public)
+// 🔓 APP VERSION CONFIGURATION (Legacy alias synced with MIN_APP_VERSION)
 // ==========================================
 router.get("/app-version", (req, res) => {
+  const minVersion = process.env.MIN_APP_VERSION || "2.1.0";
   res.json({
     success: true,
     data: {
-      latestVersion: "2.1.0",
-      // Any app version strictly lower than this will be blocked
-      minRequiredVersion: "2.0.0", 
-      // Replace with your actual Google Play Store URL
-      playStoreUrl: "https://play.google.com/store/apps/details?id=com.ascon.app" 
-    }
+      latestVersion: process.env.LATEST_APP_VERSION || minVersion,
+      minRequiredVersion: minVersion,
+      playStoreUrl:
+        "https://play.google.com/store/apps/details?id=com.ascon.app",
+    },
   });
 });
 

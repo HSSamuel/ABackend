@@ -8,7 +8,7 @@ const commentSchema = new mongoose.Schema(
       ref: "UserAuth",
       required: true,
     },
-    text: { type: String, required: true, max: 500 },
+    text: { type: String, required: true, maxlength: 500, trim: true },
   },
   { timestamps: true },
 );
@@ -22,7 +22,7 @@ const updatePostSchema = new mongoose.Schema(
       required: true,
     },
 
-    text: { type: String, max: 1000, default: "" },
+    text: { type: String, maxlength: 1000, default: "" },
     mediaUrl: { type: String, default: "" }, // Kept for backward compatibility
     mediaUrls: { type: [String], default: [] }, // ✅ NEW: Array for multiple images
     mediaType: {

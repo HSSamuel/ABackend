@@ -1,19 +1,49 @@
 const jwt = require("jsonwebtoken");
+const UserAuth = require("../models/UserAuth");
 
-module.exports = function (req, res, next) {
-  const token =
-    req.header("auth-token") || req.header("Authorization")?.split(" ")[1];
+module.exports = async function (req, res, next) {
+  const authHeader = req.header("Authorization");
+  const bearerToken =
+    authHeader && authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
+  const token = req.header("auth-token") || bearerToken;
 
-  // 1. Missing Token -> 401 (Access Denied)
   if (!token) return res.status(401).json({ message: "Access Denied" });
 
+  let verified;
   try {
-    const verified = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = verified;
-    next();
+    verified = jwt.verify(token, process.env.JWT_SECRET);
   } catch (err) {
-    // ✅ FIX: Send 401 (Unauthorized) instead of 400
-    // This tells the mobile app "Force Logout Now"
-    res.status(401).json({ message: "Invalid or Expired Token" });
+    return res.status(401).json({ message: "Invalid or Expired Token" });
+  }
+
+  try {
+    const user = await UserAuth.findById(verified._id)
+      .select("_id email isAdmin canEdit canCreatePolls isVerified")
+      .lean();
+
+    if (!user) {
+      return res.status(401).json({ message: "Account no longer exists." });
+    }
+
+    if (user.isVerified === false) {
+      return res.status(403).json({ message: "Account pending approval." });
+    }
+
+    req.user = {
+      _id: user._id.toString(),
+      email: user.email,
+      isAdmin: Boolean(user.isAdmin),
+      canEdit: Boolean(user.canEdit),
+      canCreatePolls: Boolean(user.canCreatePolls),
+      isVerified: Boolean(user.isVerified),
+    };
+
+    next();
+  } catch (dbErr) {
+    return res
+      .status(500)
+      .json({ message: "Authentication service temporarily unavailable." });
   }
 };

@@ -3,7 +3,7 @@ const Event = require("../models/Event");
 const Joi = require("joi");
 const { sendBroadcastNotification } = require("../utils/notificationHandler");
 const verifyToken = require("./verifyToken");
-const verifyAdmin = require("./verifyAdmin");
+const { verifyEditor } = require("./verifyAdmin");
 
 // ✅ NEW: Image Upload Dependencies
 const multer = require("multer");
@@ -78,8 +78,8 @@ router.get("/", async (req, res) => {
 router.post(
   "/",
   verifyToken,
-  verifyAdmin,
-  parser.array("images", 5), // ✅ FIXED: Expects an array named "images"
+  verifyEditor,
+  parser.array("images", 5),
   async (req, res) => {
     const { error } = eventSchema.validate(req.body);
     if (error)
@@ -132,8 +132,8 @@ router.post(
 router.put(
   "/:id",
   verifyToken,
-  verifyAdmin,
-  parser.array("images", 5), // ✅ FIXED: Expects an array named "images"
+  verifyEditor,
+  parser.array("images", 5),
   async (req, res) => {
     const { error } = eventSchema.validate(req.body);
     if (error)
@@ -174,7 +174,7 @@ router.put(
 
 // @route   DELETE /api/events/:id
 // @desc    Delete an event
-router.delete("/:id", verifyToken, verifyAdmin, async (req, res) => {
+router.delete("/:id", verifyToken, verifyEditor, async (req, res) => {
   try {
     const removedEvent = await Event.findByIdAndDelete(req.params.id);
     if (!removedEvent) {

@@ -25,4 +25,7 @@ const groupSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
 });
 
+groupSchema.index({ members: 1 });
+groupSchema.index({ name: 1, type: 1 }, { unique: true });
+
 module.exports = mongoose.model("Group", groupSchema);

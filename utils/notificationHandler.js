@@ -16,12 +16,34 @@ const getUniqueTokens = (user) => {
   return [...new Set(allTokens)];
 };
 
+const INVALID_TOKEN_ERRORS = [
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+  "messaging/mismatched-credential",
+];
+
+const stringifyDataPayload = (data = {}) => {
+  const safeData = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (value === undefined || value === null) continue;
+    safeData[key] =
+      typeof value === "object" ? JSON.stringify(value) : String(value);
+  }
+  return safeData;
+};
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const cleanupTokens = async (userId, tokensToRemove) => {
   if (tokensToRemove.length === 0) return;
   try {
     await UserAuth.findByIdAndUpdate(userId, {
       $pull: { fcmTokens: { $in: tokensToRemove } },
     });
+    await UserAuth.updateOne(
+      { _id: userId, deviceToken: { $in: tokensToRemove } },
+      { $unset: { deviceToken: "" } },
+    );
     logger.info(
       `🧹 Cleaned up ${tokensToRemove.length} invalid tokens for user ${userId}`,
     );
@@ -49,7 +71,7 @@ const sendBroadcastNotification = async (
     const usersWithTokens = await UserAuth.find({
       $or: [
         { fcmTokens: { $exists: true, $not: { $size: 0 } } },
-        { deviceToken: { $exists: true, $ne: null, $ne: "" } },
+        { deviceToken: { $nin: [null, ""] } },
       ],
     }).select("_id fcmTokens deviceToken");
 
@@ -58,28 +80,34 @@ const sendBroadcastNotification = async (
       return;
     }
 
+    const safeImageUrl =
+      typeof imageUrl === "string" && imageUrl.startsWith("http")
+        ? imageUrl
+        : null;
+    const safeData = stringifyDataPayload({
+      ...data,
+      image: safeImageUrl || "",
+      click_action: "FLUTTER_NOTIFICATION_CLICK",
+    });
+
     const promises = usersWithTokens.map(async (user) => {
       const uniqueTokens = getUniqueTokens(user);
       if (uniqueTokens.length === 0) return;
 
       const message = {
         notification: {
-          title,
-          body,
-          ...(imageUrl && { image: imageUrl }),
+          title: String(title || "ASCON Alumni"),
+          body: String(body || ""),
+          ...(safeImageUrl && { image: safeImageUrl }),
         },
         android: {
           notification: {
             channelId: "ascon_high_importance",
             priority: "high",
-            ...(imageUrl && { imageUrl: imageUrl }), 
+            ...(safeImageUrl && { imageUrl: safeImageUrl }),
           },
         },
-        data: {
-          ...data,
-          image: imageUrl || "", 
-          click_action: "FLUTTER_NOTIFICATION_CLICK",
-        },
+        data: safeData,
         tokens: uniqueTokens,
       };
 
@@ -90,14 +118,7 @@ const sendBroadcastNotification = async (
         response.responses.forEach((res, idx) => {
           if (!res.success) {
             const errorCode = res.error?.code;
-            const invalidTokenErrors = [
-              "messaging/registration-token-not-registered",
-              "messaging/invalid-registration-token",
-              "messaging/invalid-argument",
-              "messaging/mismatched-credential",
-            ];
-
-            if (invalidTokenErrors.includes(errorCode)) {
+            if (INVALID_TOKEN_ERRORS.includes(errorCode)) {
               failedTokens.push(uniqueTokens[idx]);
             }
           }
@@ -207,13 +228,13 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
       };
     } else {
       message.notification = {
-        title: title || "New Notification",
-        body: body || "You have a new message",
+        title: String(title || "New Notification"),
+        body: String(body || "You have a new message"),
       };
-      message.data = {
+      message.data = stringifyDataPayload({
         ...data,
         click_action: "FLUTTER_NOTIFICATION_CLICK",
-      };
+      });
       message.android = {
         notification: {
           channelId: "ascon_high_importance",
@@ -230,14 +251,7 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
     response.responses.forEach((res, idx) => {
       if (!res.success) {
         const errorCode = res.error?.code;
-        const invalidTokenErrors = [
-          "messaging/registration-token-not-registered",
-          "messaging/invalid-registration-token",
-          "messaging/invalid-argument",
-          "messaging/mismatched-credential",
-        ];
-
-        if (invalidTokenErrors.includes(errorCode)) {
+        if (INVALID_TOKEN_ERRORS.includes(errorCode)) {
           failedTokens.push(uniqueTokens[idx]);
         }
       }
@@ -267,7 +281,9 @@ const notifyPeersOfNewUser = async (newUserProfile) => {
     }
 
     if (city && city.trim() !== "") {
-      queries.push({ city: { $regex: new RegExp(`^${city.trim()}$`, "i") } });
+      queries.push({
+        city: { $regex: new RegExp(`^${escapeRegex(city.trim())}$`, "i") },
+      });
     }
 
     if (queries.length === 0) return;

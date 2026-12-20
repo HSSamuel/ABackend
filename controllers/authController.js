@@ -237,7 +237,7 @@ exports.register = asyncHandler(async (req, res) => {
     const token = jwt.sign(
       { _id: savedAuth._id, isAdmin: false, canEdit: false },
       process.env.JWT_SECRET,
-      { expiresIn: "30d" },
+      { expiresIn: "1d" },
     );
 
     res.status(201).json({
@@ -331,6 +331,10 @@ exports.login = asyncHandler(async (req, res) => {
 // --------------------------------------------------------------------------
 exports.googleLogin = asyncHandler(async (req, res) => {
   const { token, fcmToken } = req.body;
+  if (!token || typeof token !== "string") {
+    throw new AppError("Valid Google token is required.", 400);
+  }
+
   let name, rawEmail, picture;
 
   const isIdToken = token.split(".").length === 3;
@@ -340,14 +344,28 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       audience: process.env.GOOGLE_CLIENT_ID,
     });
     const payload = ticket.getPayload();
+    if (!payload || !payload.email || payload.email_verified !== true) {
+      throw new AppError("Google account email is not verified.", 401);
+    }
     name = payload.name;
     rawEmail = payload.email;
     picture = payload.picture;
   } else {
+    const tokenInfo = await axios.get(
+      "https://oauth2.googleapis.com/tokeninfo",
+      { params: { access_token: token } },
+    );
+    if (tokenInfo.data?.aud !== process.env.GOOGLE_CLIENT_ID) {
+      throw new AppError("Google token audience mismatch.", 401);
+    }
+
     const response = await axios.get(
       "https://www.googleapis.com/oauth2/v3/userinfo",
       { headers: { Authorization: `Bearer ${token}` } },
     );
+    if (!response.data?.email || response.data?.email_verified !== true) {
+      throw new AppError("Google account email is not verified.", 401);
+    }
     name = response.data.name;
     rawEmail = response.data.email;
     picture = response.data.picture;
@@ -418,7 +436,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
   const authToken = jwt.sign(
     { _id: userAuth._id, isAdmin: userAuth.isAdmin, canEdit: userAuth.canEdit },
     process.env.JWT_SECRET,
-    { expiresIn: "30d" },
+    { expiresIn: "1d" },
   );
   const refreshToken = jwt.sign(
     { _id: userAuth._id },
@@ -462,48 +480,61 @@ exports.googleLogin = asyncHandler(async (req, res) => {
 // --------------------------------------------------------------------------
 exports.refreshToken = asyncHandler(async (req, res) => {
   const { refreshToken } = req.body;
-  if (!refreshToken) throw new AppError("Refresh Token Required", 401);
+  if (!refreshToken || typeof refreshToken !== "string") {
+    throw new AppError("Refresh Token Required", 401);
+  }
 
+  let verified;
   try {
-    // 1. Verify the incoming token
-    const verified = jwt.verify(refreshToken, process.env.REFRESH_SECRET);
-    const userAuth = await UserAuth.findById(verified._id);
-
-    // 2. Check if the token exists in the user's active array
-    if (!userAuth || !userAuth.refreshTokens.includes(refreshToken)) {
-      throw new AppError("Invalid, Stolen, or Expired Refresh Token", 403);
-    }
-
-    // 3. ROTATION: Remove the used refresh token
-    userAuth.refreshTokens = userAuth.refreshTokens.filter(rt => rt !== refreshToken);
-
-    // 4. Generate a NEW Access Token
-    const newAccessToken = jwt.sign(
-      {
-        _id: userAuth._id,
-        isAdmin: userAuth.isAdmin,
-        canEdit: userAuth.canEdit,
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: "30d" },
-    );
-
-    // 5. Generate a NEW Refresh Token (30 Days)
-    const newRefreshToken = jwt.sign(
-      { _id: userAuth._id },
-      process.env.REFRESH_SECRET,
-      { expiresIn: "30d" }, // ✅ Extended to 30 days
-    );
-
-    // 6. Add the new refresh token to the array and save
-    userAuth.refreshTokens.push(newRefreshToken);
-    await userAuth.save();
-
-    // 7. Send BOTH tokens back to the client
-    res.json({ token: newAccessToken, refreshToken: newRefreshToken });
+    verified = jwt.verify(refreshToken, process.env.REFRESH_SECRET);
   } catch (err) {
     throw new AppError("Invalid Refresh Token", 403);
   }
+
+  const userAuth = await UserAuth.findById(verified._id);
+  if (!userAuth) {
+    throw new AppError("Invalid Refresh Token", 403);
+  }
+
+  if (userAuth.isVerified === false) {
+    throw new AppError("Account pending approval.", 403);
+  }
+
+  // Detect reuse of an already-rotated/revoked refresh token and lock down sessions
+  if (!userAuth.refreshTokens.includes(refreshToken)) {
+    userAuth.refreshTokens = [];
+    await userAuth.save();
+    throw new AppError("Invalid, Stolen, or Expired Refresh Token", 403);
+  }
+
+  // ROTATION: Remove the used refresh token
+  userAuth.refreshTokens = userAuth.refreshTokens.filter(
+    (rt) => rt !== refreshToken,
+  );
+
+  // Generate NEW Access Token (1 day) & Refresh Token (30 days)
+  const newAccessToken = jwt.sign(
+    {
+      _id: userAuth._id,
+      isAdmin: userAuth.isAdmin,
+      canEdit: userAuth.canEdit,
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: "1d" },
+  );
+
+  const newRefreshToken = jwt.sign(
+    { _id: userAuth._id },
+    process.env.REFRESH_SECRET,
+    { expiresIn: "30d" },
+  );
+
+  userAuth.refreshTokens = [...userAuth.refreshTokens, newRefreshToken].slice(
+    -5,
+  );
+  await userAuth.save();
+
+  res.json({ token: newAccessToken, refreshToken: newRefreshToken });
 });
 
 // --------------------------------------------------------------------------
@@ -552,7 +583,9 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
 // --------------------------------------------------------------------------
 exports.resetPassword = asyncHandler(async (req, res) => {
   const { token, newPassword } = req.body;
-  if (!newPassword || newPassword.length < 6)
+  if (!token || typeof token !== "string")
+    throw new AppError("Invalid or missing reset token.", 400);
+  if (!newPassword || typeof newPassword !== "string" || newPassword.length < 6)
     throw new AppError("Password too short.", 400);
 
   // ✅ FIX: Hash the incoming token to match what is stored in the database
@@ -580,27 +613,42 @@ exports.resetPassword = asyncHandler(async (req, res) => {
 // 9. LOGOUT
 // --------------------------------------------------------------------------
 exports.logout = asyncHandler(async (req, res) => {
-  const { userId, fcmToken, refreshToken, logoutAllDevices } = req.body;
+  const authenticatedUserId = req.user._id;
+  const { fcmToken, refreshToken, logoutAllDevices } = req.body;
 
-  if (userId) {
-    if (logoutAllDevices) {
-      await UserAuth.updateOne(
-        { _id: userId },
-        { $set: { fcmTokens: [], refreshTokens: [] } },
-      );
-    } else {
-      if (fcmToken) {
-        await UserAuth.updateOne(
-          { _id: userId },
-          { $pull: { fcmTokens: fcmToken, refreshTokens: refreshToken } },
-        );
-      } else {
-        await UserAuth.updateOne(
-          { _id: userId },
-          { $set: { fcmTokens: [] }, $pull: { refreshTokens: refreshToken } },
-        );
-      }
+  if (logoutAllDevices) {
+    await UserAuth.updateOne(
+      { _id: authenticatedUserId },
+      {
+        $set: {
+          fcmTokens: [],
+          refreshTokens: [],
+          isOnline: false,
+          lastSeen: new Date(),
+        },
+      },
+    );
+  } else {
+    const pullQuery = {};
+    if (fcmToken && typeof fcmToken === "string" && fcmToken.trim() !== "") {
+      pullQuery.fcmTokens = fcmToken;
     }
+    if (
+      refreshToken &&
+      typeof refreshToken === "string" &&
+      refreshToken.trim() !== ""
+    ) {
+      pullQuery.refreshTokens = refreshToken;
+    }
+
+    const updateOps = {
+      $set: { isOnline: false, lastSeen: new Date() },
+    };
+    if (Object.keys(pullQuery).length > 0) {
+      updateOps.$pull = pullQuery;
+    }
+
+    await UserAuth.updateOne({ _id: authenticatedUserId }, updateOps);
   }
 
   res.status(200).json({ message: "Logged out successfully" });
