@@ -5,15 +5,21 @@ const Notification = require("../models/Notification");
 const UserProfile = require("../models/UserProfile");
 const logger = require("./logger");
 
+const FCM_MULTICAST_BATCH_SIZE = 500;
+
+const isFirebaseReady = () => {
+  if (!admin.apps || admin.apps.length === 0) {
+    logger.warn("⚠️ Skipping FCM push: Firebase Admin is not initialized.");
+    return false;
+  }
+  return true;
+};
+
 const getUniqueTokens = (user) => {
-  let allTokens = [];
-  if (user.fcmTokens && user.fcmTokens.length > 0) {
-    allTokens = [...user.fcmTokens];
+  if (!user || !Array.isArray(user.fcmTokens) || user.fcmTokens.length === 0) {
+    return [];
   }
-  if (user.deviceToken && !allTokens.includes(user.deviceToken)) {
-    allTokens.push(user.deviceToken);
-  }
-  return [...new Set(allTokens)];
+  return [...new Set(user.fcmTokens.filter((t) => typeof t === "string" && t.trim() !== ""))];
 };
 
 const INVALID_TOKEN_ERRORS = [
@@ -32,18 +38,12 @@ const stringifyDataPayload = (data = {}) => {
   return safeData;
 };
 
-const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 const cleanupTokens = async (userId, tokensToRemove) => {
-  if (tokensToRemove.length === 0) return;
+  if (!tokensToRemove || tokensToRemove.length === 0) return;
   try {
     await UserAuth.findByIdAndUpdate(userId, {
       $pull: { fcmTokens: { $in: tokensToRemove } },
     });
-    await UserAuth.updateOne(
-      { _id: userId, deviceToken: { $in: tokensToRemove } },
-      { $unset: { deviceToken: "" } },
-    );
     logger.info(
       `🧹 Cleaned up ${tokensToRemove.length} invalid tokens for user ${userId}`,
     );
@@ -68,17 +68,29 @@ const sendBroadcastNotification = async (
     await newNotification.save();
     logger.info("💾 Broadcast saved to database.");
 
+    if (!isFirebaseReady()) return;
+
     const usersWithTokens = await UserAuth.find({
-      $or: [
-        { fcmTokens: { $exists: true, $not: { $size: 0 } } },
-        { deviceToken: { $nin: [null, ""] } },
-      ],
-    }).select("_id fcmTokens deviceToken");
+      isVerified: true,
+      fcmTokens: { $exists: true, $not: { $size: 0 } },
+    })
+      .select("_id +fcmTokens")
+      .lean();
 
     if (usersWithTokens.length === 0) {
-      logger.warn("⚠️ No users found with FCM Tokens.");
+      logger.warn("⚠️ No verified users found with FCM Tokens.");
       return;
     }
+
+    const tokenToUserId = new Map();
+    for (const user of usersWithTokens) {
+      for (const token of getUniqueTokens(user)) {
+        tokenToUserId.set(token, user._id.toString());
+      }
+    }
+
+    const allTokens = Array.from(tokenToUserId.keys());
+    if (allTokens.length === 0) return;
 
     const safeImageUrl =
       typeof imageUrl === "string" && imageUrl.startsWith("http")
@@ -90,10 +102,10 @@ const sendBroadcastNotification = async (
       click_action: "FLUTTER_NOTIFICATION_CLICK",
     });
 
-    const promises = usersWithTokens.map(async (user) => {
-      const uniqueTokens = getUniqueTokens(user);
-      if (uniqueTokens.length === 0) return;
+    const invalidByUser = new Map();
 
+    for (let i = 0; i < allTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
+      const chunk = allTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
       const message = {
         notification: {
           title: String(title || "ASCON Alumni"),
@@ -108,31 +120,33 @@ const sendBroadcastNotification = async (
           },
         },
         data: safeData,
-        tokens: uniqueTokens,
+        tokens: chunk,
       };
 
       try {
         const response = await admin.messaging().sendEachForMulticast(message);
-        const failedTokens = [];
-
         response.responses.forEach((res, idx) => {
-          if (!res.success) {
-            const errorCode = res.error?.code;
-            if (INVALID_TOKEN_ERRORS.includes(errorCode)) {
-              failedTokens.push(uniqueTokens[idx]);
+          if (!res.success && INVALID_TOKEN_ERRORS.includes(res.error?.code)) {
+            const badToken = chunk[idx];
+            const uid = tokenToUserId.get(badToken);
+            if (uid) {
+              if (!invalidByUser.has(uid)) invalidByUser.set(uid, []);
+              invalidByUser.get(uid).push(badToken);
             }
           }
         });
-
-        if (failedTokens.length > 0) {
-          await cleanupTokens(user._id, failedTokens);
-        }
       } catch (sendError) {
-        logger.warn(`Failed to send to user ${user._id}: ${sendError.message}`);
+        logger.warn(`Broadcast chunk ${i} failed: ${sendError.message}`);
       }
-    });
+    }
 
-    await Promise.all(promises);
+    if (invalidByUser.size > 0) {
+      await Promise.allSettled(
+        Array.from(invalidByUser.entries()).map(([uid, badTokens]) =>
+          cleanupTokens(uid, badTokens),
+        ),
+      );
+    }
   } catch (error) {
     logger.error(`❌ Broadcast Failed: ${error.message}`);
   }
@@ -149,80 +163,55 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
 
     const isChat = data.type === "chat_message";
 
-    const extractedSenderId = data.senderId || data.id || null;
-    const extractedProfilePic = data.profilePicture || "";
-
-    if (title && body && !isCall) {
+    // Persist non-call, non-chat personal notifications to the in-app bell feed
+    if (title && body && !isCall && !isChat) {
       const newNotification = new Notification({
         recipientId: userId,
         title,
         message: body,
         isBroadcast: false,
-        senderId: extractedSenderId,
-        profilePicture: extractedProfilePic,
         data: data,
       });
       await newNotification.save();
     }
 
-    const user = await UserAuth.findById(userId).select(
-      "fcmTokens deviceToken",
-    );
+    if (!isFirebaseReady()) return;
+
+    const user = await UserAuth.findById(userId)
+      .select("_id +fcmTokens")
+      .lean();
     if (!user) return;
 
     const uniqueTokens = getUniqueTokens(user);
-    if (uniqueTokens.length === 0) {
-      logger.warn(`⚠️ User ${userId} has no tokens.`);
-      return;
-    }
+    if (uniqueTokens.length === 0) return;
 
-    let message = {
-      tokens: uniqueTokens,
-    };
+    const safeData = stringifyDataPayload(data);
+    let message = { tokens: uniqueTokens };
 
     if (isCall) {
-      const safeStringifiedData = {};
-      for (const [key, value] of Object.entries(data)) {
-        safeStringifiedData[key] =
-          typeof value === "object" ? JSON.stringify(value) : String(value);
-      }
-
       message.data = {
-        ...safeStringifiedData,
+        ...safeData,
         type: data.type || "incoming_call",
       };
-
-      message.android = {
-        priority: "high",
-      };
-
+      message.android = { priority: "high" };
       message.apns = {
         headers: { "apns-priority": "10" },
         payload: { aps: { "content-available": 1 } },
       };
     } else if (isChat) {
-      const safeStringifiedData = {};
-      for (const [key, value] of Object.entries(data)) {
-        safeStringifiedData[key] =
-          typeof value === "object" ? JSON.stringify(value) : String(value);
-      }
-
-      // ✅ FIX 6 & 3: Removed `message.notification` here.
-      // This forces the OS to stay quiet and passes the raw data payload directly
-      // to Flutter's _firebaseMessagingBackgroundHandler to build the rich UI.
+      // Data-only payload so Flutter builds rich reply/mark-read actions
       message.data = {
-        title: title || "New Message",
-        body: body || "",
-        ...safeStringifiedData,
+        ...safeData,
+        title: String(title || "New Message"),
+        body: String(body || ""),
         click_action: "FLUTTER_NOTIFICATION_CLICK",
       };
-
       message.android = { priority: "high" };
       message.apns = {
         payload: {
           aps: {
             "content-available": 1,
-            category: "CHAT_REPLY", 
+            category: "CHAT_REPLY",
           },
         },
       };
@@ -231,10 +220,10 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
         title: String(title || "New Notification"),
         body: String(body || "You have a new message"),
       };
-      message.data = stringifyDataPayload({
-        ...data,
+      message.data = {
+        ...safeData,
         click_action: "FLUTTER_NOTIFICATION_CLICK",
-      });
+      };
       message.android = {
         notification: {
           channelId: "ascon_high_importance",
@@ -249,11 +238,8 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
 
     const failedTokens = [];
     response.responses.forEach((res, idx) => {
-      if (!res.success) {
-        const errorCode = res.error?.code;
-        if (INVALID_TOKEN_ERRORS.includes(errorCode)) {
-          failedTokens.push(uniqueTokens[idx]);
-        }
+      if (!res.success && INVALID_TOKEN_ERRORS.includes(res.error?.code)) {
+        failedTokens.push(uniqueTokens[idx]);
       }
     });
 
@@ -267,65 +253,65 @@ const sendPersonalNotification = async (userId, title, body, data = {}) => {
 
 const notifyPeersOfNewUser = async (newUserProfile) => {
   try {
-    const { userId, fullName, yearOfAttendance, city, profilePicture } =
-      newUserProfile;
-
-    const queries = [];
+    const { userId, fullName, yearOfAttendance, profilePicture } =
+      newUserProfile || {};
 
     if (
-      yearOfAttendance &&
-      yearOfAttendance !== "General" &&
-      yearOfAttendance !== "Unknown"
+      !userId ||
+      !yearOfAttendance ||
+      yearOfAttendance === "General" ||
+      yearOfAttendance === "Unknown"
     ) {
-      queries.push({ yearOfAttendance: yearOfAttendance });
+      return;
     }
-
-    if (city && city.trim() !== "") {
-      queries.push({
-        city: { $regex: new RegExp(`^${escapeRegex(city.trim())}$`, "i") },
-      });
-    }
-
-    if (queries.length === 0) return;
 
     const peers = await UserProfile.find({
       userId: { $ne: userId },
-      $or: queries,
-    }).select("userId yearOfAttendance city");
+      yearOfAttendance: yearOfAttendance,
+    })
+      .select("userId")
+      .lean();
 
     if (peers.length === 0) return;
 
+    const peerIds = peers.map((p) => p.userId);
+    const verifiedPeers = await UserAuth.find({
+      _id: { $in: peerIds },
+      isVerified: true,
+    })
+      .select("_id")
+      .lean();
+
+    if (verifiedPeers.length === 0) return;
+
+    const safeName = (fullName || "A classmate").trim();
     const newUserIdStr = userId.toString();
-    const firstName = fullName.split(" ")[0];
+    const BATCH_SIZE = 25;
 
-    const promises = peers.map((peer) => {
-      let title = "New Alumni Joined! 🎉";
-      let body = `${firstName} just joined the ASCON Alumni Network!`;
+    for (let i = 0; i < verifiedPeers.length; i += BATCH_SIZE) {
+      const batch = verifiedPeers.slice(i, i + BATCH_SIZE);
+      await Promise.allSettled(
+        batch.map((peer) =>
+          sendPersonalNotification(
+            peer._id.toString(),
+            "Classmate Alert! 🎓",
+            `${safeName} from your Class of ${yearOfAttendance} just joined!`,
+            {
+              type: "new_alumni",
+              route: "alumni_detail",
+              id: newUserIdStr,
+              senderId: newUserIdStr,
+              profilePicture: profilePicture || "",
+              fullName: safeName,
+            },
+          ),
+        ),
+      );
+    }
 
-      if (peer.yearOfAttendance == yearOfAttendance) {
-        title = "Classmate Alert! 🎓";
-        body = `${fullName} from your Class of ${yearOfAttendance} just joined!`;
-      } else if (
-        peer.city &&
-        city &&
-        peer.city.toLowerCase() === city.toLowerCase()
-      ) {
-        title = "New Alumni Near You! 📍";
-        body = `${firstName} just joined the network from ${city}. Say hi!`;
-      }
-
-      return sendPersonalNotification(peer.userId.toString(), title, body, {
-        type: "new_alumni",
-        route: "alumni_detail",
-        id: newUserIdStr,
-        senderId: newUserIdStr,
-        profilePicture: profilePicture || "",
-        fullName: fullName,
-      });
-    });
-
-    await Promise.all(promises);
-    logger.info(`📢 Notified ${peers.length} peers about new user ${fullName}`);
+    logger.info(
+      `📢 Notified ${verifiedPeers.length} verified classmates about new user ${safeName}`,
+    );
   } catch (err) {
     logger.error(`❌ Error notifying peers: ${err.message}`);
   }

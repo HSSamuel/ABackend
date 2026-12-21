@@ -12,7 +12,13 @@ const userAuthSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
     },
-    password: { type: String, required: true, minlength: 6, maxlength: 1024 },
+    password: {
+      type: String,
+      required: true,
+      minlength: 6,
+      maxlength: 1024,
+      select: false,
+    },
 
     // System & Auth States
     isVerified: { type: Boolean, default: true },
@@ -23,16 +29,16 @@ const userAuthSchema = new mongoose.Schema(
     provider: { type: String, default: "local", enum: ["local", "google"] },
 
     // Password Reset
-    resetPasswordToken: { type: String },
-    resetPasswordExpires: { type: Date },
+    resetPasswordToken: { type: String, select: false },
+    resetPasswordExpires: { type: Date, select: false },
 
     // Real-Time System (Needed at the Auth level for socket connection checks)
     isOnline: { type: Boolean, default: false },
     lastSeen: { type: Date, default: Date.now },
 
     // ✅ Arrays explicitly capped at 5 tokens to manage devices securely
-    fcmTokens: { type: [String], default: [] }, // Push notification tokens
-    refreshTokens: { type: [String], default: [] }, // Security: Active Refresh Tokens
+    fcmTokens: { type: [String], default: [], select: false }, // Push notification tokens
+    refreshTokens: { type: [String], default: [], select: false }, // Security: Active Refresh Tokens
   },
   {
     timestamps: true,
@@ -60,5 +66,6 @@ userAuthSchema.pre("save", function () {
 
 userAuthSchema.index({ resetPasswordToken: 1 }, { sparse: true });
 userAuthSchema.index({ isVerified: 1 });
+userAuthSchema.index({ fcmTokens: 1 });
 
 module.exports = mongoose.model("UserAuth", userAuthSchema);

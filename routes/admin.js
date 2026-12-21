@@ -7,11 +7,18 @@ const UserSettings = require("../models/UserSettings");
 // Related Models for Cascade Delete
 const Message = require("../models/Message");
 const Notification = require("../models/Notification");
+const Group = require("../models/Group");
+const GroupFile = require("../models/GroupFile");
+const Conversation = require("../models/Conversation");
+const CallLog = require("../models/CallLog");
+const DocumentRequest = require("../models/DocumentRequest");
+const Poll = require("../models/Poll");
 
 const Event = require("../models/Event");
 const Programme = require("../models/Programme");
 const UpdatePost = require("../models/UpdatePost");
 const Joi = require("joi");
+const AppError = require("../utils/AppError");
 const verifyToken = require("./verifyToken");
 const {
   verifyAdmin: checkAdmin,
@@ -22,15 +29,41 @@ const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const cloudinary = require("../config/cloudinary").cloudinary;
 
+const ALLOWED_ADMIN_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+]);
+
 // Configure Storage for Admin Content (Events/Programmes)
 const adminStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
-    folder: "ascon_content", // Clean separate folder
+    folder: "ascon_content",
     allowed_formats: ["jpg", "png", "jpeg", "webp"],
   },
 });
-const adminUpload = multer({ storage: adminStorage });
+
+const adminUpload = multer({
+  storage: adminStorage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_ADMIN_MIMES.has((file.mimetype || "").toLowerCase())) {
+      return cb(new AppError("Only JPG, PNG, and WebP images are allowed.", 400));
+    }
+    cb(null, true);
+  },
+});
+
+const cleanupUploadedFiles = async (files) => {
+  if (!Array.isArray(files) || files.length === 0) return;
+  await Promise.allSettled(
+    files
+      .filter((f) => f && f.filename)
+      .map((f) => cloudinary.uploader.destroy(f.filename)),
+  );
+};
 
 const {
   sendBroadcastNotification,
@@ -200,18 +233,42 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(userId)) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
-    if (userId === req.user._id) {
+    if (userId === req.user._id.toString()) {
       return res
         .status(400)
         .json({ message: "You cannot delete your own admin account." });
     }
 
+    const deletedAuth = await UserAuth.findByIdAndDelete(userId);
+    if (!deletedAuth) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
     await Promise.all([
-      UserAuth.findByIdAndDelete(userId),
-      UserProfile.findOneAndDelete({ userId: userId }),
-      UserSettings.findOneAndDelete({ userId: userId }),
+      UserProfile.findOneAndDelete({ userId }),
+      UserSettings.findOneAndDelete({ userId }),
       Notification.deleteMany({ recipientId: userId }),
       Message.deleteMany({ sender: userId }),
+      Group.updateMany(
+        { $or: [{ members: userId }, { admins: userId }] },
+        { $pull: { members: userId, admins: userId } },
+      ),
+      Conversation.updateMany(
+        { participants: userId },
+        { $pull: { participants: userId } },
+      ),
+      UpdatePost.deleteMany({ authorId: userId }),
+      UpdatePost.updateMany(
+        { $or: [{ likes: userId }, { "comments.userId": userId }] },
+        { $pull: { likes: userId, comments: { userId } } },
+      ),
+      DocumentRequest.deleteMany({ user: userId }),
+      CallLog.deleteMany({ $or: [{ caller: userId }, { receiver: userId }] }),
+      GroupFile.deleteMany({ uploader: userId }),
+      Poll.updateMany(
+        { votedUsers: userId },
+        { $pull: { votedUsers: userId } },
+      ),
     ]);
 
     res.json({
@@ -227,7 +284,7 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
-    if (req.params.id === req.user._id) {
+    if (req.params.id === req.user._id.toString()) {
       return res
         .status(400)
         .json({ message: "You cannot modify your own edit permissions." });
@@ -235,6 +292,12 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
 
     const userAuth = await UserAuth.findById(req.params.id);
     if (!userAuth) return res.status(404).json({ message: "User not found." });
+
+    if (!userAuth.isAdmin && !userAuth.canEdit) {
+      return res
+        .status(400)
+        .json({ message: "Grant Admin access before enabling edit permissions." });
+    }
 
     userAuth.canEdit = !userAuth.canEdit;
     await userAuth.save();
@@ -251,7 +314,7 @@ router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
-    if (req.params.id === req.user._id) {
+    if (req.params.id === req.user._id.toString()) {
       return res
         .status(400)
         .json({ message: "You cannot revoke your own admin access." });
@@ -273,6 +336,9 @@ router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
 
 router.put("/users/:id/verify", verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
     const userAuth = await UserAuth.findById(req.params.id);
     const userProfile = await UserProfile.findOne({ userId: req.params.id });
 
@@ -294,11 +360,11 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
     userAuth.isVerified = true;
     await Promise.all([userAuth.save(), userProfile.save()]);
 
-    await sendPersonalNotification(
+    sendPersonalNotification(
       userAuth._id,
       "Account Verified! 🎉",
       "Your ASCON Alumni account has been approved. You can now access your Digital ID.",
-    );
+    ).catch((e) => console.error("Verify notification failed:", e));
 
     res.json({ message: "User Verified & Notified!" });
   } catch (err) {
@@ -315,14 +381,20 @@ router.post(
   verifyEditor,
   adminUpload.array("images", 5),
   async (req, res) => {
+    const { error, value } = eventSchema.validate(req.body);
+    if (error) {
+      await cleanupUploadedFiles(req.files);
+      return res.status(400).json({ message: error.details[0].message });
+    }
+
     try {
-      const { title, description, date, time, type, location } = req.body;
+      const { title, description, date, time, type, location, image } = value;
 
       let imageUrls = [];
       if (req.files && req.files.length > 0) {
         imageUrls = req.files.map((file) => file.path);
-      } else if (req.body.image) {
-        imageUrls = [req.body.image];
+      } else if (image) {
+        imageUrls = [image];
       }
 
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
@@ -330,7 +402,7 @@ router.post(
       const newEvent = new Event({
         title,
         description,
-        date: date ? new Date(date) : undefined,
+        date: date ? new Date(date) : new Date(),
         time,
         type: type || "News",
         image: mainImage,
@@ -339,15 +411,16 @@ router.post(
       });
       await newEvent.save();
 
-      await sendBroadcastNotification(
+      sendBroadcastNotification(
         title,
         `${description.substring(0, 60)}...`,
         { route: "event_detail", id: newEvent._id.toString(), type: "event" },
-        mainImage 
-      );
+        mainImage,
+      ).catch((e) => console.error("Event broadcast failed:", e));
 
       res.status(201).json({ message: "Event created!", event: newEvent });
     } catch (err) {
+      await cleanupUploadedFiles(req.files);
       console.error("Event Create Error:", err);
       res.status(500).json({ message: err.message });
     }
@@ -359,21 +432,47 @@ router.put(
   verifyEditor,
   adminUpload.array("images", 5),
   async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      await cleanupUploadedFiles(req.files);
+      return res.status(400).json({ message: "Invalid event ID." });
+    }
+
+    const { error, value } = eventSchema.validate(req.body);
+    if (error) {
+      await cleanupUploadedFiles(req.files);
+      return res.status(400).json({ message: error.details[0].message });
+    }
+
     try {
-      const updateData = { ...req.body };
+      const updateData = {
+        title: value.title,
+        description: value.description,
+        ...(value.date ? { date: new Date(value.date) } : {}),
+        ...(value.time !== undefined ? { time: value.time } : {}),
+        ...(value.location !== undefined ? { location: value.location } : {}),
+        type: value.type,
+      };
 
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
+      } else if (value.image) {
+        updateData.image = value.image;
+        updateData.images = [value.image];
       }
 
       const updatedEvent = await Event.findByIdAndUpdate(
         req.params.id,
         updateData,
-        { new: true },
+        { new: true, runValidators: true },
       );
+      if (!updatedEvent) {
+        await cleanupUploadedFiles(req.files);
+        return res.status(404).json({ message: "Event not found." });
+      }
       res.json({ message: "Event updated!", event: updatedEvent });
     } catch (err) {
+      await cleanupUploadedFiles(req.files);
       res.status(500).json({ message: err.message });
     }
   },
@@ -381,7 +480,13 @@ router.put(
 
 router.delete("/events/:id", verifyEditor, async (req, res) => {
   try {
-    await Event.findByIdAndDelete(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid event ID." });
+    }
+    const deleted = await Event.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ message: "Event not found." });
+    }
     res.json({ message: "Event deleted." });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -416,6 +521,9 @@ router.get("/programmes", async (req, res) => {
 
 router.get("/programmes/:id", async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid programme ID." });
+    }
     const programme = await Programme.findById(req.params.id);
     if (!programme)
       return res.status(404).json({ message: "Programme not found" });
@@ -428,26 +536,28 @@ router.get("/programmes/:id", async (req, res) => {
 router.post(
   "/programmes",
   verifyEditor,
-  adminUpload.array("images", 5), // ✅ FIXED: Expects an array named "images"
+  adminUpload.array("images", 5),
   async (req, res) => {
-    const { error } = programmeSchema.validate(req.body);
-    if (error)
+    const { error, value } = programmeSchema.validate(req.body);
+    if (error) {
+      await cleanupUploadedFiles(req.files);
       return res.status(400).json({ message: error.details[0].message });
+    }
 
     try {
-      const { title, description, location, duration, fee } = req.body;
+      const { title, description, location, duration, fee, image } = value;
 
-      // Check duplication
       const exists = await Programme.findOne({ title });
-      if (exists)
+      if (exists) {
+        await cleanupUploadedFiles(req.files);
         return res.status(400).json({ message: "Programme already exists." });
+      }
 
-      // ✅ Extract Image URLs
       let imageUrls = [];
       if (req.files && req.files.length > 0) {
         imageUrls = req.files.map((file) => file.path);
-      } else if (req.body.image) {
-        imageUrls = [req.body.image];
+      } else if (image) {
+        imageUrls = [image];
       }
 
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
@@ -463,19 +573,20 @@ router.post(
       });
       await newProg.save();
 
-      await sendBroadcastNotification(
+      sendBroadcastNotification(
         title,
         `${description.substring(0, 60)}...`,
         {
           route: "programme_detail",
           id: newProg._id.toString(),
           type: "programme",
-        }, // Added type: "programme"
-        mainImage, // ✅ Pass the uploaded image URL here
-      );
+        },
+        mainImage,
+      ).catch((e) => console.error("Programme broadcast failed:", e));
 
       res.status(201).json({ message: "Programme added!", programme: newProg });
     } catch (err) {
+      await cleanupUploadedFiles(req.files);
       res.status(500).json({ message: err.message });
     }
   },
@@ -484,30 +595,48 @@ router.post(
 router.put(
   "/programmes/:id",
   verifyEditor,
-  adminUpload.array("images", 5), // ✅ FIXED: Expects an array named "images"
+  adminUpload.array("images", 5),
   async (req, res) => {
-    const { error } = programmeSchema.validate(req.body);
-    if (error)
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      await cleanupUploadedFiles(req.files);
+      return res.status(400).json({ message: "Invalid programme ID." });
+    }
+
+    const { error, value } = programmeSchema.validate(req.body);
+    if (error) {
+      await cleanupUploadedFiles(req.files);
       return res.status(400).json({ message: error.details[0].message });
+    }
 
     try {
-      const updateData = { ...req.body };
+      const updateData = {
+        title: value.title,
+        description: value.description,
+        location: value.location,
+        duration: value.duration,
+        ...(value.fee !== undefined ? { fee: value.fee } : {}),
+      };
 
-      // ✅ Update image only if new file
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
-      } else if (req.body.image) {
-        updateData.image = req.body.image;
+      } else if (value.image) {
+        updateData.image = value.image;
+        updateData.images = [value.image];
       }
 
       const updatedProg = await Programme.findByIdAndUpdate(
         req.params.id,
         updateData,
-        { new: true },
+        { new: true, runValidators: true },
       );
+      if (!updatedProg) {
+        await cleanupUploadedFiles(req.files);
+        return res.status(404).json({ message: "Programme not found." });
+      }
       res.json({ message: "Programme updated!", programme: updatedProg });
     } catch (err) {
+      await cleanupUploadedFiles(req.files);
       res.status(500).json({ message: err.message });
     }
   },
@@ -515,7 +644,13 @@ router.put(
 
 router.delete("/programmes/:id", verifyEditor, async (req, res) => {
   try {
-    await Programme.findByIdAndDelete(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid programme ID." });
+    }
+    const deleted = await Programme.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ message: "Programme not found." });
+    }
     res.json({ message: "Programme deleted." });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -524,6 +659,9 @@ router.delete("/programmes/:id", verifyEditor, async (req, res) => {
 
 router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
     const { year } = req.body;
     const profile = await UserProfile.findOne({ userId: req.params.id });
     if (!profile)
@@ -549,6 +687,9 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
 
 router.put("/users/:id/toggle-poll-admin", verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid user ID." });
+    }
     const userAuth = await UserAuth.findById(req.params.id);
     if (!userAuth) return res.status(404).json({ message: "User not found" });
 

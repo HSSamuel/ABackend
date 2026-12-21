@@ -13,15 +13,18 @@ const documentRequestSchema = new mongoose.Schema(
       ],
       required: true,
     },
-    details: { type: String, required: true }, // e.g., "Send to X University"
+    details: { type: String, required: true, trim: true, maxlength: 1500 },
     status: {
       type: String,
       enum: ["Pending", "Processing", "Ready", "Delivered", "Rejected"],
       default: "Pending",
     },
-    adminComment: { type: String, default: "" },
+    adminComment: { type: String, default: "", trim: true, maxlength: 1500 },
   },
   { timestamps: true },
 );
+
+documentRequestSchema.index({ user: 1, createdAt: -1 });
+documentRequestSchema.index({ status: 1, createdAt: -1 });
 
 module.exports = mongoose.model("DocumentRequest", documentRequestSchema);

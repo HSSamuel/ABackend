@@ -65,4 +65,8 @@ eventSchema.set("toJSON", {
   },
 });
 
+eventSchema.index({ date: -1 });
+eventSchema.index({ type: 1, date: -1 });
+eventSchema.index({ createdAt: -1 });
+
 module.exports = mongoose.model("Event", eventSchema);

@@ -1,18 +1,54 @@
 const router = require("express").Router();
+const mongoose = require("mongoose");
 const DocumentRequest = require("../models/DocumentRequest");
 const UserProfile = require("../models/UserProfile");
 const verifyToken = require("./verifyToken");
 const { verifyAdmin, verifyEditor } = require("./verifyAdmin");
 const { sendPersonalNotification } = require("../utils/notificationHandler");
 
+const VALID_DOC_TYPES = [
+  "Transcript",
+  "Certificate",
+  "Reference Letter",
+  "Statement of Result",
+];
+const VALID_DOC_STATUSES = [
+  "Pending",
+  "Processing",
+  "Ready",
+  "Delivered",
+  "Rejected",
+];
+
 // 1. Create a Request (User)
 router.post("/", verifyToken, async (req, res) => {
   try {
-    const { type, details } = req.body;
+    const { type, details } = req.body || {};
+    const cleanDetails = typeof details === "string" ? details.trim() : "";
+
+    if (!VALID_DOC_TYPES.includes(type)) {
+      return res.status(400).json({ message: "Invalid document type." });
+    }
+    if (!cleanDetails || cleanDetails.length > 1500) {
+      return res.status(400).json({
+        message: "Details are required and must be under 1500 characters.",
+      });
+    }
+
+    const pendingCount = await DocumentRequest.countDocuments({
+      user: req.user._id,
+      status: "Pending",
+    });
+    if (pendingCount >= 10) {
+      return res.status(429).json({
+        message: "You have too many pending document requests.",
+      });
+    }
+
     const newDoc = new DocumentRequest({
       user: req.user._id,
       type,
-      details,
+      details: cleanDetails,
     });
     const savedDoc = await newDoc.save();
     res.status(201).json(savedDoc);
@@ -36,9 +72,16 @@ router.get("/my", verifyToken, async (req, res) => {
 // 3. Get All Requests (Admin)
 router.get("/all", verifyToken, verifyAdmin, async (req, res) => {
   try {
-    const docs = await DocumentRequest.find()
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
+    const filter =
+      req.query.status && VALID_DOC_STATUSES.includes(req.query.status)
+        ? { status: req.query.status }
+        : {};
+
+    const docs = await DocumentRequest.find(filter)
       .populate("user", "email")
       .sort({ createdAt: -1 })
+      .limit(limit)
       .lean();
 
     const userIds = docs
@@ -80,23 +123,43 @@ router.get("/all", verifyToken, verifyAdmin, async (req, res) => {
 // 4. Update Status (Admin Editor)
 router.put("/:id", verifyToken, verifyEditor, async (req, res) => {
   try {
-    const { status, adminComment } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid document request ID." });
+    }
+
+    const { status, adminComment } = req.body || {};
+    const updatePayload = {};
+    if (status !== undefined) {
+      if (!VALID_DOC_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid status value." });
+      }
+      updatePayload.status = status;
+    }
+    if (adminComment !== undefined) {
+      updatePayload.adminComment =
+        typeof adminComment === "string"
+          ? adminComment.trim().slice(0, 1500)
+          : "";
+    }
+
+    if (Object.keys(updatePayload).length === 0) {
+      return res.status(400).json({ message: "No valid update fields provided." });
+    }
+
     const doc = await DocumentRequest.findByIdAndUpdate(
       req.params.id,
-      { status, adminComment },
+      updatePayload,
       { new: true, runValidators: true },
     );
     if (!doc) {
       return res.status(404).json({ message: "Document request not found." });
     }
 
-    if (doc) {
-      await sendPersonalNotification(
-        doc.user,
-        "Document Update 📄",
-        `Your ${doc.type} request is now ${status}.`,
-      );
-    }
+    sendPersonalNotification(
+      doc.user,
+      "Document Update 📄",
+      `Your ${doc.type} request is now ${doc.status}.`,
+    ).catch((e) => console.error("Doc update notification failed:", e));
 
     res.json(doc);
   } catch (err) {
@@ -104,28 +167,36 @@ router.put("/:id", verifyToken, verifyEditor, async (req, res) => {
   }
 });
 
-// ✅ 5. DELETE REQUEST (User) - NEW ROUTE
+// 5. Delete Request (Atomic pending-only delete)
 router.delete("/:id", verifyToken, async (req, res) => {
   try {
-    // Find the doc and ensure it belongs to the requesting user
-    const doc = await DocumentRequest.findOne({
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid document request ID." });
+    }
+
+    const deleted = await DocumentRequest.findOneAndDelete({
       _id: req.params.id,
       user: req.user._id,
+      status: "Pending",
     });
 
-    if (!doc) {
+    if (!deleted) {
+      const exists = await DocumentRequest.findOne({
+        _id: req.params.id,
+        user: req.user._id,
+      })
+        .select("status")
+        .lean();
+
+      if (exists) {
+        return res.status(400).json({
+          message: "Only pending document requests can be deleted.",
+        });
+      }
       return res
         .status(404)
         .json({ message: "Request not found or access denied" });
     }
-
-    if (doc.status !== "Pending") {
-      return res.status(400).json({
-        message: "Only pending document requests can be deleted.",
-      });
-    }
-
-    await DocumentRequest.findByIdAndDelete(req.params.id);
 
     res.json({ message: "Request deleted successfully" });
   } catch (err) {

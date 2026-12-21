@@ -12,109 +12,128 @@ const runWeeklySmartMatch = () => {
       logger.info("🤖 Starting Weekly Smart Match Engine...");
 
       try {
-        const activeUsers = await UserAuth.find({
-          fcmTokens: { $exists: true, $not: { $size: 0 } },
-          isVerified: true,
-        })
-          .select("_id")
-          .lean();
+        // 1. Fetch all verified users (and identify which have active FCM tokens) in 2 bulk reads
+        const [verifiedUsers, allProfiles] = await Promise.all([
+          UserAuth.find({ isVerified: true })
+            .select("_id +fcmTokens")
+            .lean(),
+          UserProfile.find({})
+            .select("_id userId fullName profilePicture programmeTitle yearOfAttendance skills")
+            .lean(),
+        ]);
+
+        const verifiedIdSet = new Set(
+          verifiedUsers.map((u) => u._id.toString()),
+        );
+        const pushableIdSet = new Set(
+          verifiedUsers
+            .filter((u) => Array.isArray(u.fcmTokens) && u.fcmTokens.length > 0)
+            .map((u) => u._id.toString()),
+        );
+
+        const verifiedProfiles = allProfiles
+          .filter((p) => p.userId && verifiedIdSet.has(p.userId.toString()))
+          .map((p) => ({
+            ...p,
+            uidStr: p.userId.toString(),
+            cleanProg: (p.programmeTitle || "").trim(),
+            skillSet: new Set(
+              Array.isArray(p.skills) ? p.skills.filter(Boolean) : [],
+            ),
+          }));
+
+        // Pre-build inverted indexes so candidate lookup is fast
+        const byYear = new Map();
+        const byProg = new Map();
+        for (const p of verifiedProfiles) {
+          if (p.yearOfAttendance) {
+            if (!byYear.has(p.yearOfAttendance)) byYear.set(p.yearOfAttendance, []);
+            byYear.get(p.yearOfAttendance).push(p);
+          }
+          if (p.cleanProg) {
+            if (!byProg.has(p.cleanProg)) byProg.set(p.cleanProg, []);
+            byProg.get(p.cleanProg).push(p);
+          }
+        }
+
+        const notificationsToSend = [];
+
+        for (const user of verifiedProfiles) {
+          if (!pushableIdSet.has(user.uidStr)) continue;
+          if (!user.cleanProg && !user.yearOfAttendance && user.skillSet.size === 0) {
+            continue;
+          }
+
+          const candidateSet = new Set();
+          if (user.yearOfAttendance && byYear.has(user.yearOfAttendance)) {
+            byYear.get(user.yearOfAttendance).forEach((c) => candidateSet.add(c));
+          }
+          if (user.cleanProg && byProg.has(user.cleanProg)) {
+            byProg.get(user.cleanProg).forEach((c) => candidateSet.add(c));
+          }
+          if (user.skillSet.size > 0 && candidateSet.size < 20) {
+            verifiedProfiles.forEach((c) => candidateSet.add(c));
+          }
+
+          let bestScore = 0;
+          let topMatches = [];
+
+          for (const candidate of candidateSet) {
+            if (candidate.uidStr === user.uidStr) continue;
+            let score = 0;
+            if (user.cleanProg && candidate.cleanProg === user.cleanProg) score += 5;
+            if (user.yearOfAttendance && candidate.yearOfAttendance === user.yearOfAttendance) {
+              score += 3;
+            }
+            if (user.skillSet.size > 0 && candidate.skillSet.size > 0) {
+              for (const s of user.skillSet) {
+                if (candidate.skillSet.has(s)) score += 2;
+              }
+            }
+
+            if (score > bestScore) {
+              bestScore = score;
+              topMatches = [candidate];
+            } else if (score > 0 && score === bestScore) {
+              topMatches.push(candidate);
+            }
+          }
+
+          if (topMatches.length > 0) {
+            // Randomly pick among equal top matches so users discover new peers each week
+            const match =
+              topMatches[Math.floor(Math.random() * topMatches.length)];
+            notificationsToSend.push({
+              targetUid: user.uidStr,
+              match,
+            });
+          }
+        }
 
         let pushCount = 0;
-
-        for (const authUser of activeUsers) {
-          const currentUserProfile = await UserProfile.findOne({
-            userId: authUser._id,
-          })
-            .select("programmeTitle yearOfAttendance skills organization")
-            .lean();
-          if (!currentUserProfile) continue;
-
-          const userProgramme = (currentUserProfile.programmeTitle || "").trim();
-          const userYear = currentUserProfile.yearOfAttendance || null;
-          const userSkills = Array.isArray(currentUserProfile.skills)
-            ? currentUserProfile.skills.filter(Boolean)
-            : [];
-
-          if (!userProgramme && !userYear && userSkills.length === 0) continue;
-
-          const matchPipeline = [
-            { $match: { userId: { $ne: authUser._id } } },
-            {
-              $lookup: {
-                from: "userauths",
-                localField: "userId",
-                foreignField: "_id",
-                as: "auth",
-              },
-            },
-            { $unwind: "$auth" },
-            { $match: { "auth.isVerified": true } },
-            {
-              $addFields: {
-                programmeScore: userProgramme
-                  ? {
-                      $cond: [{ $eq: ["$programmeTitle", userProgramme] }, 5, 0],
-                    }
-                  : 0,
-                yearScore: userYear
-                  ? {
-                      $cond: [{ $eq: ["$yearOfAttendance", userYear] }, 3, 0],
-                    }
-                  : 0,
-                skillScore:
-                  userSkills.length > 0
-                    ? {
-                        $multiply: [
-                          {
-                            $size: {
-                              $setIntersection: [
-                                { $ifNull: ["$skills", []] },
-                                userSkills,
-                              ],
-                            },
-                          },
-                          2,
-                        ],
-                      }
-                    : 0,
-              },
-            },
-            {
-              $addFields: {
-                totalScore: {
-                  $add: ["$programmeScore", "$yearScore", "$skillScore"],
+        const BATCH_SIZE = 25;
+        for (let i = 0; i < notificationsToSend.length; i += BATCH_SIZE) {
+          const batch = notificationsToSend.slice(i, i + BATCH_SIZE);
+          const results = await Promise.allSettled(
+            batch.map(({ targetUid, match }) =>
+              sendPersonalNotification(
+                targetUid,
+                "New Alumni Match",
+                `You share an ASCON background with ${match.fullName || "an alumnus"}. Tap to connect!`,
+                {
+                  type: "new_match",
+                  route: "alumni_detail",
+                  profileId: match._id.toString(),
+                  userId: match.uidStr,
+                  id: match.uidStr,
+                  fullName: match.fullName || "Alumni Member",
+                  image: match.profilePicture || "",
+                  profilePicture: match.profilePicture || "",
                 },
-              },
-            },
-            { $match: { totalScore: { $gt: 0 } } },
-            { $sort: { totalScore: -1 } },
-            { $limit: 1 },
-          ];
-
-          const topMatchResult = await UserProfile.aggregate(matchPipeline);
-
-          if (topMatchResult.length > 0) {
-            const match = topMatchResult[0];
-            const title = "New Alumni Match";
-            const body = `You share an ASCON background with ${match.fullName}. Tap to connect!`;
-
-            await sendPersonalNotification(
-              authUser._id.toString(),
-              title,
-              body,
-              {
-                type: "new_match",
-                route: "alumni_detail",
-                profileId: match._id.toString(),
-                userId: match.userId.toString(),
-                id: match.userId.toString(),
-                fullName: match.fullName || "Alumni Member",
-                image: match.profilePicture || "",
-                profilePicture: match.profilePicture || "",
-              },
-            );
-            pushCount++;
-          }
+              ),
+            ),
+          );
+          pushCount += results.filter((r) => r.status === "fulfilled").length;
         }
 
         logger.info(

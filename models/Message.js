@@ -4,7 +4,7 @@ const mongoose = require("mongoose");
 const reactionSchema = new mongoose.Schema(
   {
     userId: { type: String, required: true },
-    emoji: { type: String, required: true },
+    emoji: { type: String, required: true, maxlength: 32 },
   },
   { _id: false }
 );
@@ -30,7 +30,7 @@ const messageSchema = new mongoose.Schema(
       default: "sent",
     },
 
-    text: { type: String, default: "" },
+    text: { type: String, default: "", maxlength: 5000 },
     fileUrl: { type: String, default: "" },
     fileName: { type: String, default: "" },
 

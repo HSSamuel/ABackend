@@ -1,10 +1,18 @@
+const mongoose = require("mongoose");
 const { RtcTokenBuilder, RtcRole } = require("agora-access-token");
 const CallLog = require("../models/CallLog");
+const Group = require("../models/Group");
+const logger = require("../utils/logger");
 
-const CHANNEL_REGEX = /^[a-zA-Z0-9_-]{3,64}$/;
+const CHANNEL_REGEX = /^call_[a-zA-Z0-9_-]{4,58}$/;
+const MAX_CALL_DURATION_SECS = 2700; // 45 minutes hard cap
 
 exports.generateToken = async (req, res) => {
-  const { channelName, uid } = req.body;
+  const { channelName, uid, groupId } = req.body || {};
+
+  if (!req.user?._id) {
+    return res.status(401).json({ error: "Authentication required" });
+  }
 
   if (
     !channelName ||
@@ -15,7 +23,8 @@ exports.generateToken = async (req, res) => {
   }
 
   const safeChannel = channelName.trim();
-  const parsedUid = uid === undefined || uid === null || uid === "" ? 0 : Number(uid);
+  const parsedUid =
+    uid === undefined || uid === null || uid === "" ? 0 : Number(uid);
   if (!Number.isInteger(parsedUid) || parsedUid < 0 || parsedUid > 4294967295) {
     return res.status(400).json({ error: "Invalid uid" });
   }
@@ -27,14 +36,15 @@ exports.generateToken = async (req, res) => {
   }
 
   try {
-    // If a 1-on-1 CallLog exists for this channel, enforce strict participant & active-state checks
+    const userId = req.user._id.toString();
+    let remainingDurationSecs = MAX_CALL_DURATION_SECS;
+
     const existingCall = await CallLog.findOne({ channelName: safeChannel })
       .sort({ createdAt: -1 })
-      .select("caller receiver status")
+      .select("caller receiver status startTime createdAt")
       .lean();
 
     if (existingCall) {
-      const userId = req.user._id.toString();
       const isParticipant =
         existingCall.caller.toString() === userId ||
         existingCall.receiver.toString() === userId;
@@ -48,14 +58,38 @@ exports.generateToken = async (req, res) => {
       if (["ended", "missed", "declined"].includes(existingCall.status)) {
         return res.status(403).json({ error: "This call has already ended." });
       }
+
+      // Enforce hard 45-minute cap measured from call startTime (prevents infinite renewal)
+      const anchorTime = new Date(
+        existingCall.startTime || existingCall.createdAt,
+      ).getTime();
+      const elapsedSecs = Math.max(0, Math.floor((Date.now() - anchorTime) / 1000));
+      remainingDurationSecs = MAX_CALL_DURATION_SECS - elapsedSecs;
+
+      if (remainingDurationSecs <= 0) {
+        return res
+          .status(403)
+          .json({ error: "Maximum call duration reached." });
+      }
+    } else if (groupId) {
+      if (!mongoose.Types.ObjectId.isValid(groupId)) {
+        return res.status(400).json({ error: "Invalid groupId" });
+      }
+      const isMember = await Group.exists({ _id: groupId, members: userId });
+      if (!isMember) {
+        return res
+          .status(403)
+          .json({ error: "You are not a member of this group." });
+      }
+    } else if (process.env.REQUIRE_CALL_LOG === "true") {
+      return res
+        .status(404)
+        .json({ error: "Active call session not found for this channel." });
     }
 
     const role = RtcRole.PUBLISHER;
-
-    // ⏱️ COST SAFEGUARD: Set Max Call Duration to 45 minutes (2700 seconds)
-    const expirationTimeInSeconds = 2700;
     const currentTimestamp = Math.floor(Date.now() / 1000);
-    const privilegeExpiredTs = currentTimestamp + expirationTimeInSeconds;
+    const privilegeExpiredTs = currentTimestamp + remainingDurationSecs;
 
     const token = RtcTokenBuilder.buildTokenWithUid(
       appId,
@@ -69,10 +103,10 @@ exports.generateToken = async (req, res) => {
     res.json({
       token,
       channelName: safeChannel,
-      maxDurationSecs: expirationTimeInSeconds,
+      maxDurationSecs: remainingDurationSecs,
     });
   } catch (error) {
-    console.error("Agora Token Error:", error);
+    logger.error(`Agora Token Error: ${error.message}`);
     res.status(500).json({ error: "Failed to generate token" });
   }
 };

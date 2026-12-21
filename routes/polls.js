@@ -1,5 +1,6 @@
 // backend/routes/polls.js
 const router = require("express").Router();
+const mongoose = require("mongoose");
 const Poll = require("../models/Poll");
 const Group = require("../models/Group");
 const Message = require("../models/Message");
@@ -11,24 +12,48 @@ const {
   sendPersonalNotification,
 } = require("../utils/notificationHandler");
 
+// Protect voter anonymity: never expose other users' IDs while keeping v2.1.0 clients compatible
+const sanitizePollForUser = (pollDoc, userId) => {
+  const obj = pollDoc.toObject ? pollDoc.toObject() : { ...pollDoc };
+  const uidStr = userId ? userId.toString() : null;
+  const voters = Array.isArray(obj.votedUsers) ? obj.votedUsers : [];
+  const hasVoted = Boolean(
+    uidStr && voters.some((id) => id.toString() === uidStr),
+  );
+  return {
+    ...obj,
+    hasVoted,
+    totalVoters: voters.length,
+    votedUsers: hasVoted && uidStr ? [uidStr] : [],
+  };
+};
+
 // ==========================================
 // 1. GET ALL RELEVANT POLLS (Dashboard)
 // ==========================================
 router.get("/", verifyToken, async (req, res) => {
   try {
-    const userGroups = await Group.find({ members: req.user._id }).select(
-      "_id",
-    );
+    const userGroups = await Group.find({ members: req.user._id })
+      .select("_id")
+      .lean();
     const groupIds = userGroups.map((g) => g._id);
+    const now = new Date();
 
     const polls = await Poll.find({
       isActive: true,
-      $or: [{ group: { $in: groupIds } }, { group: null }],
+      $and: [
+        { $or: [{ group: { $in: groupIds } }, { group: null }] },
+        { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
+      ],
     })
       .sort({ createdAt: -1 })
-      .limit(20);
+      .limit(20)
+      .lean();
 
-    res.json({ success: true, data: polls });
+    res.json({
+      success: true,
+      data: polls.map((p) => sanitizePollForUser(p, req.user._id)),
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -39,6 +64,9 @@ router.get("/", verifyToken, async (req, res) => {
 // ==========================================
 router.get("/group/:groupId", verifyToken, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group ID." });
+    }
     const isMember = await Group.exists({
       _id: req.params.groupId,
       members: req.user._id,
@@ -49,11 +77,19 @@ router.get("/group/:groupId", verifyToken, async (req, res) => {
         .json({ message: "Access denied. Group members only." });
     }
 
+    const now = new Date();
     const polls = await Poll.find({
       group: req.params.groupId,
       isActive: true,
-    }).sort({ createdAt: -1 });
-    res.json({ success: true, data: polls });
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.json({
+      success: true,
+      data: polls.map((p) => sanitizePollForUser(p, req.user._id)),
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -75,17 +111,46 @@ router.post("/", verifyToken, async (req, res) => {
         .json({ message: "At least 2 poll options are required." });
     }
 
-    const cleanOptions = options
-      .map((opt) => (typeof opt === "string" ? opt.trim() : ""))
-      .filter((opt) => opt.length > 0);
-    if (cleanOptions.length < 2) {
+    if (question.trim().length > 300) {
       return res
         .status(400)
-        .json({ message: "At least 2 non-empty options are required." });
+        .json({ message: "Poll question cannot exceed 300 characters." });
+    }
+
+    const seenOpts = new Set();
+    const cleanOptions = [];
+    for (const opt of options) {
+      if (typeof opt !== "string") continue;
+      const trimmed = opt.trim();
+      if (!trimmed || trimmed.length > 120) continue;
+      const key = trimmed.toLowerCase();
+      if (!seenOpts.has(key)) {
+        seenOpts.add(key);
+        cleanOptions.push(trimmed);
+      }
+    }
+    if (cleanOptions.length < 2 || cleanOptions.length > 10) {
+      return res
+        .status(400)
+        .json({ message: "Between 2 and 10 unique options are required." });
+    }
+
+    let parsedExpiresAt = null;
+    if (expiresAt) {
+      const dt = new Date(expiresAt);
+      if (Number.isNaN(dt.getTime()) || dt <= new Date()) {
+        return res
+          .status(400)
+          .json({ message: "expiresAt must be a valid future date." });
+      }
+      parsedExpiresAt = dt;
     }
 
     let targetGroup = null;
     if (groupId) {
+      if (!mongoose.Types.ObjectId.isValid(groupId)) {
+        return res.status(400).json({ message: "Invalid groupId." });
+      }
       targetGroup = await Group.findById(groupId);
       if (!targetGroup)
         return res.status(404).json({ message: "Group not found." });
@@ -121,7 +186,7 @@ router.post("/", verifyToken, async (req, res) => {
       question: question.trim(),
       options: formattedOptions,
       createdBy: req.user._id,
-      expiresAt,
+      expiresAt: parsedExpiresAt,
       group: groupId || null,
       votedUsers: [],
     });
@@ -153,7 +218,7 @@ router.post("/", verifyToken, async (req, res) => {
         };
 
         await Conversation.findByIdAndUpdate(conversation._id, {
-          lastMessage: "📊 New Poll: " + poll.question,
+          lastMessage: "New Poll: " + poll.question,
           lastMessageSender: req.user._id,
           lastMessageAt: Date.now(),
         });
@@ -195,9 +260,9 @@ router.post("/", verifyToken, async (req, res) => {
         ),
       ).catch(() => {});
     } else {
-      await sendBroadcastNotification("New Global Poll! 🗳️", poll.question, {
+      sendBroadcastNotification("New Global Poll!", poll.question, {
         route: "polls",
-      });
+      }).catch((e) => console.error("Global poll broadcast failed:", e));
     }
 
     res.status(201).json({ success: true, data: poll });
@@ -212,11 +277,14 @@ router.post("/", verifyToken, async (req, res) => {
 // ==========================================
 router.put("/:id/vote", verifyToken, async (req, res) => {
   try {
-    const { optionId } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid poll ID." });
+    }
+    const { optionId } = req.body || {};
     const userId = req.user._id;
 
-    if (!optionId) {
-      return res.status(400).json({ message: "optionId is required." });
+    if (!optionId || !mongoose.Types.ObjectId.isValid(optionId)) {
+      return res.status(400).json({ message: "Valid optionId is required." });
     }
 
     const poll = await Poll.findById(req.params.id);
@@ -225,7 +293,7 @@ router.put("/:id/vote", verifyToken, async (req, res) => {
     if (!poll.isActive) {
       return res.status(400).json({ message: "This poll is no longer active." });
     }
-    if (poll.expiresAt && new Date(poll.expiresAt) < new Date()) {
+    if (poll.expiresAt && new Date(poll.expiresAt) <= new Date()) {
       return res.status(400).json({ message: "This poll has expired." });
     }
 
@@ -245,13 +313,14 @@ router.put("/:id/vote", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid option" });
     }
 
-    // Atomic single-vote update prevents concurrent double-voting
+    const now = new Date();
     const updatedPoll = await Poll.findOneAndUpdate(
       {
         _id: req.params.id,
         isActive: true,
         votedUsers: { $ne: userId },
         "options._id": optionId,
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
       },
       {
         $inc: { "options.$.voteCount": 1 },
@@ -261,24 +330,31 @@ router.put("/:id/vote", verifyToken, async (req, res) => {
     );
 
     if (!updatedPoll) {
-      return res.status(400).json({ message: "You have already voted." });
+      return res
+        .status(400)
+        .json({ message: "You have already voted or this poll has closed." });
     }
 
+    const safeBroadcastPoll = sanitizePollForUser(updatedPoll, null);
     if (req.io) {
       if (updatedPoll.group) {
         req.io.to(updatedPoll.group.toString()).emit("poll_updated", {
           pollId: updatedPoll._id,
-          updatedPoll: updatedPoll,
+          updatedPoll: safeBroadcastPoll,
         });
       } else {
         req.io.emit("poll_updated", {
           pollId: updatedPoll._id,
-          updatedPoll: updatedPoll,
+          updatedPoll: safeBroadcastPoll,
         });
       }
     }
 
-    res.json({ success: true, message: "Vote recorded", data: updatedPoll });
+    res.json({
+      success: true,
+      message: "Vote recorded",
+      data: sanitizePollForUser(updatedPoll, userId),
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -289,19 +365,31 @@ router.put("/:id/vote", verifyToken, async (req, res) => {
 // ==========================================
 router.delete("/:id", verifyToken, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid poll ID." });
+    }
     const poll = await Poll.findById(req.params.id);
     if (!poll) return res.status(404).json({ message: "Poll not found" });
 
-    if (poll.createdBy.toString() !== req.user._id && !req.user.isAdmin) {
+    const isCreator =
+      poll.createdBy && poll.createdBy.toString() === req.user._id.toString();
+    let isGroupAdmin = false;
+    if (poll.group) {
+      isGroupAdmin = Boolean(
+        await Group.exists({ _id: poll.group, admins: req.user._id }),
+      );
+    }
+
+    if (!isCreator && !isGroupAdmin && !req.user.isAdmin) {
       return res
         .status(403)
         .json({ message: "Unauthorized to delete this poll." });
     }
 
-    await Poll.findByIdAndDelete(req.params.id);
-
-    // Also remove the associated chat message? (Optional, but cleaner)
-    // await Message.findOneAndDelete({ pollId: req.params.id });
+    await Promise.all([
+      Poll.findByIdAndDelete(req.params.id),
+      Message.deleteMany({ pollId: req.params.id }),
+    ]);
 
     if (req.io) {
       if (poll.group) {
@@ -324,30 +412,64 @@ router.delete("/:id", verifyToken, async (req, res) => {
 // ==========================================
 router.put("/:id", verifyToken, async (req, res) => {
   try {
-    const { question } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid poll ID." });
+    }
+    const cleanQuestion =
+      typeof req.body?.question === "string" ? req.body.question.trim() : "";
+    if (!cleanQuestion || cleanQuestion.length > 300) {
+      return res.status(400).json({
+        message: "Question is required and must be under 300 characters.",
+      });
+    }
+
     const poll = await Poll.findById(req.params.id);
     if (!poll) return res.status(404).json({ message: "Poll not found" });
 
-    if (poll.createdBy.toString() !== req.user._id && !req.user.isAdmin) {
+    const isCreator =
+      poll.createdBy && poll.createdBy.toString() === req.user._id.toString();
+    let isGroupAdmin = false;
+    if (poll.group) {
+      isGroupAdmin = Boolean(
+        await Group.exists({ _id: poll.group, admins: req.user._id }),
+      );
+    }
+
+    if (!isCreator && !isGroupAdmin && !req.user.isAdmin) {
       return res
         .status(403)
         .json({ message: "Unauthorized to edit this poll." });
     }
 
-    poll.question = question || poll.question;
+    if (poll.votedUsers && poll.votedUsers.length > 0) {
+      return res.status(400).json({
+        message: "Cannot edit poll question after votes have been cast.",
+      });
+    }
+
+    poll.question = cleanQuestion;
     await poll.save();
 
+    const safeBroadcastPoll = sanitizePollForUser(poll, null);
     if (req.io) {
       if (poll.group) {
-        req.io
-          .to(poll.group.toString())
-          .emit("poll_updated", { pollId: poll._id, updatedPoll: poll });
+        req.io.to(poll.group.toString()).emit("poll_updated", {
+          pollId: poll._id,
+          updatedPoll: safeBroadcastPoll,
+        });
       } else {
-        req.io.emit("poll_updated", { pollId: poll._id, updatedPoll: poll });
+        req.io.emit("poll_updated", {
+          pollId: poll._id,
+          updatedPoll: safeBroadcastPoll,
+        });
       }
     }
 
-    res.json({ success: true, message: "Poll updated", data: poll });
+    res.json({
+      success: true,
+      message: "Poll updated",
+      data: sanitizePollForUser(poll, req.user._id),
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

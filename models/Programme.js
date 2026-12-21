@@ -14,15 +14,18 @@ const programmeSchema = new mongoose.Schema({
   location: {
     type: String,
     required: true,
+    trim: true,
   },
   duration: {
     type: String,
     required: true,
+    trim: true,
   },
   fee: {
     type: String,
     required: false,
     default: "Free",
+    trim: true,
   },
   image: {
     type: String,
@@ -39,5 +42,8 @@ const programmeSchema = new mongoose.Schema({
     default: Date.now,
   },
 });
+
+programmeSchema.index({ createdAt: -1 });
+programmeSchema.index({ title: 1 });
 
 module.exports = mongoose.model("Programme", programmeSchema);

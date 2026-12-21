@@ -1,16 +1,23 @@
 const router = require("express").Router();
+const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Joi = require("joi");
+const AppError = require("../utils/AppError");
 const { sendBroadcastNotification } = require("../utils/notificationHandler");
 const verifyToken = require("./verifyToken");
 const { verifyEditor } = require("./verifyAdmin");
 
-// ✅ NEW: Image Upload Dependencies
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const cloudinary = require("../config/cloudinary").cloudinary;
 
-// ✅ Configure Cloudinary Storage
+const ALLOWED_EVENT_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+]);
+
 const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
@@ -19,7 +26,25 @@ const storage = new CloudinaryStorage({
   },
 });
 
-const parser = multer({ storage: storage });
+const parser = multer({
+  storage: storage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_EVENT_MIMES.has((file.mimetype || "").toLowerCase())) {
+      return cb(new AppError("Only JPG, PNG, and WebP images are allowed.", 400));
+    }
+    cb(null, true);
+  },
+});
+
+const cleanupEventUploads = async (files) => {
+  if (!Array.isArray(files) || files.length === 0) return;
+  await Promise.allSettled(
+    files
+      .filter((f) => f && f.filename)
+      .map((f) => cloudinary.uploader.destroy(f.filename)),
+  );
+};
 
 // ==========================================
 // 🛡️ VALIDATION SCHEMA
@@ -51,16 +76,14 @@ const eventSchema = Joi.object({
 // @desc    Get all events
 router.get("/", async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
-    const events = await Event.find()
-      .sort({ date: -1 })
-      .skip(skip)
-      .limit(limit);
-
-    const total = await Event.countDocuments();
+    const [events, total] = await Promise.all([
+      Event.find().sort({ date: -1 }).skip(skip).limit(limit).lean(),
+      Event.countDocuments(),
+    ]);
 
     res.json({
       events,
@@ -81,48 +104,47 @@ router.post(
   verifyEditor,
   parser.array("images", 5),
   async (req, res) => {
-    const { error } = eventSchema.validate(req.body);
-    if (error)
+    const { error, value } = eventSchema.validate(req.body);
+    if (error) {
+      await cleanupEventUploads(req.files);
       return res.status(400).json({ message: error.details[0].message });
+    }
 
     try {
-      // ✅ Extract Image URLs
       let imageUrls = [];
       if (req.files && req.files.length > 0) {
         imageUrls = req.files.map((file) => file.path);
-      } else if (req.body.image) {
-        imageUrls = [req.body.image]; // Fallback
+      } else if (value.image) {
+        imageUrls = [value.image];
       }
 
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
 
       const event = new Event({
-        title: req.body.title,
-        description: req.body.description,
-        date: req.body.date,
-        time: req.body.time,
-        location: req.body.location,
-        type: req.body.type,
+        title: value.title,
+        description: value.description,
+        date: value.date ? new Date(value.date) : new Date(),
+        time: value.time,
+        location: value.location,
+        type: value.type,
         image: mainImage,
         images: imageUrls,
       });
 
       const savedEvent = await event.save();
 
-      try {
-        await sendBroadcastNotification(
-          savedEvent.title,
-          `${savedEvent.description.substring(0, 50)}...`,
-          { route: "event_detail", id: savedEvent._id.toString(), type: "event" }, // Added type: "event"
-  mainImage // ✅ Pass the uploaded image URL here
-);
-      } catch (notifyErr) {
-        console.error("Notification failed:", notifyErr);
-      }
+      sendBroadcastNotification(
+        savedEvent.title,
+        `${savedEvent.description.substring(0, 50)}...`,
+        { route: "event_detail", id: savedEvent._id.toString(), type: "event" },
+        mainImage,
+      ).catch((notifyErr) => console.error("Notification failed:", notifyErr));
 
       res.status(201).json(savedEvent);
     } catch (err) {
-      res.status(400).json({ message: err.message });
+      await cleanupEventUploads(req.files);
+      const status = err.name === "ValidationError" ? 400 : 500;
+      res.status(status).json({ message: err.message });
     }
   },
 );
@@ -135,38 +157,48 @@ router.put(
   verifyEditor,
   parser.array("images", 5),
   async (req, res) => {
-    const { error } = eventSchema.validate(req.body);
-    if (error)
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      await cleanupEventUploads(req.files);
+      return res.status(400).json({ message: "Invalid event ID" });
+    }
+
+    const { error, value } = eventSchema.validate(req.body);
+    if (error) {
+      await cleanupEventUploads(req.files);
       return res.status(400).json({ message: error.details[0].message });
+    }
 
     try {
       const updateData = {
-        title: req.body.title,
-        description: req.body.description,
-        date: req.body.date,
-        time: req.body.time,
-        location: req.body.location,
-        type: req.body.type,
+        title: value.title,
+        description: value.description,
+        ...(value.date ? { date: new Date(value.date) } : {}),
+        time: value.time,
+        location: value.location,
+        type: value.type,
       };
 
-      // ✅ Update images if new files are uploaded
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
-      } else if (req.body.image) {
-        updateData.image = req.body.image;
+      } else if (value.image) {
+        updateData.image = value.image;
+        updateData.images = [value.image];
       }
 
       const updatedEvent = await Event.findByIdAndUpdate(
         req.params.id,
         updateData,
-        { new: true },
+        { new: true, runValidators: true },
       );
 
-      if (!updatedEvent)
+      if (!updatedEvent) {
+        await cleanupEventUploads(req.files);
         return res.status(404).json({ message: "Event not found" });
+      }
       res.json(updatedEvent);
     } catch (err) {
+      await cleanupEventUploads(req.files);
       res.status(500).json({ message: err.message });
     }
   },
@@ -176,6 +208,9 @@ router.put(
 // @desc    Delete an event
 router.delete("/:id", verifyToken, verifyEditor, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid event ID" });
+    }
     const removedEvent = await Event.findByIdAndDelete(req.params.id);
     if (!removedEvent) {
       return res.status(404).json({ message: "Event not found" });
@@ -190,6 +225,9 @@ router.delete("/:id", verifyToken, verifyEditor, async (req, res) => {
 // @desc    Get single event
 router.get("/:id", async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid event ID" });
+    }
     const event = await Event.findById(req.params.id);
     if (!event) return res.status(404).json({ message: "Event not found" });
     res.json({ data: event });

@@ -20,16 +20,16 @@ const userProfileSchema = new mongoose.Schema(
     },
     alumniId: { type: String, unique: true, sparse: true },
     profilePicture: { type: String, default: "" },
-    bio: { type: String, default: "" },
+    bio: { type: String, default: "", trim: true, maxlength: 1000 },
 
     // Professional Fields
     skills: { type: [String], default: [] },
-    jobTitle: { type: String, default: "" },
-    organization: { type: String, default: "" },
+    jobTitle: { type: String, default: "", trim: true, maxlength: 150 },
+    organization: { type: String, default: "", trim: true, maxlength: 200 },
 
     // ASCON History
-    programmeTitle: { type: String, required: false },
-    customProgramme: { type: String, default: "" },
+    programmeTitle: { type: String, required: false, trim: true, maxlength: 200 },
+    customProgramme: { type: String, default: "", trim: true, maxlength: 200 },
     yearOfAttendance: { type: Number, required: false },
   },
   { timestamps: true },
@@ -42,5 +42,6 @@ userProfileSchema.index({
 });
 userProfileSchema.index({ yearOfAttendance: -1 });
 userProfileSchema.index({ programmeTitle: 1 });
+userProfileSchema.index({ skills: 1 });
 
 module.exports = mongoose.model("UserProfile", userProfileSchema);

@@ -8,7 +8,7 @@ const noticeSchema = new mongoose.Schema({
 });
 
 const groupSchema = new mongoose.Schema({
-  name: { type: String, required: true },
+  name: { type: String, required: true, trim: true, maxlength: 150 },
   description: { type: String, default: "" },
   type: {
     type: String,
@@ -27,5 +27,6 @@ const groupSchema = new mongoose.Schema({
 
 groupSchema.index({ members: 1 });
 groupSchema.index({ name: 1, type: 1 }, { unique: true });
+groupSchema.index({ type: 1, name: 1 });
 
 module.exports = mongoose.model("Group", groupSchema);

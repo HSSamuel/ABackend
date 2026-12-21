@@ -6,11 +6,13 @@
     "dev": "nodemon server.js",
     "test": "jest"
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "jest": {
     "testEnvironment": "node"
   },
   "dependencies": {
-    "@sendgrid/mail": "^8.1.6",
     "@socket.io/redis-adapter": "^8.3.0",
     "agora-access-token": "^2.0.4",
     "axios": "^1.13.2",

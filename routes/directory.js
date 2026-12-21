@@ -26,54 +26,45 @@ const escapeRegex = (string) => {
 // =========================================================
 router.get("/", verifyToken, async (req, res) => {
   try {
-    const { search, mentorship, classmates } = req.query;
-
-    let profileMatch = {};
-    let settingsMatch = {};
+    const { search, classmates } = req.query;
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const skip = (page - 1) * limit;
 
     const currentUserId = new mongoose.Types.ObjectId(req.user._id);
-
-    // Fetch current user details to calculate dynamic mutual connections
-    const currentUser = await UserProfile.findOne({
-      userId: currentUserId,
-    }).select("yearOfAttendance industry");
+    const currentUser = await UserProfile.findOne({ userId: currentUserId })
+      .select("yearOfAttendance programmeTitle")
+      .lean();
 
     const currentYear = currentUser?.yearOfAttendance || -1;
-    const currentInd = currentUser?.industry || "UNKNOWN_INDUSTRY_XYZ";
+    const currentProg = (currentUser?.programmeTitle || "").trim();
 
-    // Filter by Mentorship Status
-    if (mentorship === "true") {
-      settingsMatch["settings.isOpenToMentorship"] = true;
-    }
+    const andConditions = [{ userId: { $ne: currentUserId } }];
 
-    // Filter by Classmates (Same Year)
     if (classmates === "true") {
-      if (currentYear !== -1) {
-        profileMatch.yearOfAttendance = currentYear;
-      } else {
-        profileMatch.yearOfAttendance = -1;
-      }
+      andConditions.push({ yearOfAttendance: currentYear });
     }
 
-    // Search Logic (Profile Text Search)
     const trimmedSearch = typeof search === "string" ? search.trim() : "";
     if (trimmedSearch) {
-      const isYear = /^\d{4}$/.test(trimmedSearch);
-      if (isYear) {
-        profileMatch.yearOfAttendance = Number(trimmedSearch);
+      if (/^\d{4}$/.test(trimmedSearch)) {
+        andConditions.push({ yearOfAttendance: Number(trimmedSearch) });
       } else {
-        profileMatch.$text = { $search: trimmedSearch };
+        const safeRegex = new RegExp(escapeRegex(trimmedSearch), "i");
+        andConditions.push({
+          $or: [
+            { fullName: safeRegex },
+            { jobTitle: safeRegex },
+            { organization: safeRegex },
+            { programmeTitle: safeRegex },
+            { alumniId: safeRegex },
+          ],
+        });
       }
     }
 
-    // Aggregation Pipeline
     const alumniList = await UserProfile.aggregate([
-      { $match: profileMatch },
-
-      // Exclude the currently logged-in user
-      { $match: { userId: { $ne: currentUserId } } },
-
-      // Join with Auth table to check verification & online status
+      { $match: { $and: andConditions } },
       {
         $lookup: {
           from: "userauths",
@@ -84,69 +75,59 @@ router.get("/", verifyToken, async (req, res) => {
       },
       { $unwind: "$auth" },
       { $match: { "auth.isVerified": true } },
-
-      // Join with Settings table
-      {
-        $lookup: {
-          from: "usersettings",
-          localField: "userId",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      { $unwind: "$settings" },
-      { $match: settingsMatch },
-
-      // Sorting: Online first, then Mentors, then Year
       {
         $sort: {
           "auth.isOnline": -1,
-          "settings.isOpenToMentorship": -1,
           yearOfAttendance: -1,
+          fullName: 1,
         },
       },
-
-      // Limits the payload size sent over the network
-      { $limit: 50 },
-
-      // ✅ REAL-TIME MUTUAL CONNECTIONS LOGIC
+      { $skip: skip },
+      { $limit: limit },
       {
         $lookup: {
           from: "userprofiles",
           let: {
             targetUserId: "$userId",
             targetYear: "$yearOfAttendance",
-            targetIndustry: "$industry",
+            targetProg: "$programmeTitle",
           },
           pipeline: [
             {
               $match: {
                 $expr: {
                   $and: [
-                    { $ne: ["$userId", currentUserId] }, // Not the current user
-                    { $ne: ["$userId", "$$targetUserId"] }, // Not the target user
-                    // Condition 1: Connected to Current User (Shares year or industry)
+                    { $ne: ["$userId", currentUserId] },
+                    { $ne: ["$userId", "$$targetUserId"] },
                     {
                       $or: [
-                        { $eq: ["$yearOfAttendance", currentYear] },
                         {
                           $and: [
-                            { $eq: ["$industry", currentInd] },
-                            { $ne: ["$industry", null] },
-                            { $ne: ["$industry", ""] },
+                            { $gt: [currentYear, 0] },
+                            { $eq: ["$yearOfAttendance", currentYear] },
+                          ],
+                        },
+                        {
+                          $and: [
+                            { $ne: [currentProg, ""] },
+                            { $eq: ["$programmeTitle", currentProg] },
                           ],
                         },
                       ],
                     },
-                    // Condition 2: Connected to Target User (Shares year or industry)
                     {
                       $or: [
-                        { $eq: ["$yearOfAttendance", "$$targetYear"] },
                         {
                           $and: [
-                            { $eq: ["$industry", "$$targetIndustry"] },
-                            { $ne: ["$$targetIndustry", null] },
-                            { $ne: ["$$targetIndustry", ""] },
+                            { $ne: ["$$targetYear", null] },
+                            { $eq: ["$yearOfAttendance", "$$targetYear"] },
+                          ],
+                        },
+                        {
+                          $and: [
+                            { $ne: ["$$targetProg", null] },
+                            { $ne: ["$$targetProg", ""] },
+                            { $eq: ["$programmeTitle", "$$targetProg"] },
                           ],
                         },
                       ],
@@ -155,8 +136,7 @@ router.get("/", verifyToken, async (req, res) => {
                 },
               },
             },
-            { $limit: 5 }, // Only pull up to 5 to populate UI ("Name and 4 others")
-            // ✅ FIX: Included `userId` and `_id` so clicking works perfectly
+            { $limit: 5 },
             {
               $project: {
                 _id: "$userId",
@@ -171,27 +151,22 @@ router.get("/", verifyToken, async (req, res) => {
           as: "mutualConnections",
         },
       },
-
-      // Project final fields
       {
         $project: {
           _id: "$userId",
+          userId: 1,
           fullName: 1,
           profilePicture: 1,
           programmeTitle: 1,
+          customProgramme: 1,
           yearOfAttendance: 1,
           alumniId: 1,
           jobTitle: 1,
           organization: 1,
           bio: 1,
-          linkedin: 1,
-          phoneNumber: 1,
-          industry: 1,
-          city: 1,
           email: "$auth.email",
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
-          isOpenToMentorship: "$settings.isOpenToMentorship",
           mutualConnections: 1,
         },
       },
@@ -214,17 +189,28 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
     if (!currentProfile)
       return res.status(404).json({ message: "User not found" });
 
-    const userSkills = currentProfile.skills || [];
-    const userIndustry = currentProfile.industry
-      ? currentProfile.industry.toLowerCase()
-      : "";
-
-    // Variables for mutual connection lookup
+    const userSkills = Array.isArray(currentProfile.skills)
+      ? currentProfile.skills.filter(Boolean)
+      : [];
     const currentYear = currentProfile.yearOfAttendance || -1;
-    const currentInd = currentProfile.industry || "UNKNOWN_INDUSTRY_XYZ";
+    const currentProg = (currentProfile.programmeTitle || "").trim();
+
+    const orFilters = [];
+    if (currentYear > 0) orFilters.push({ yearOfAttendance: currentYear });
+    if (currentProg) orFilters.push({ programmeTitle: currentProg });
+    if (userSkills.length > 0) orFilters.push({ skills: { $in: userSkills } });
+
+    if (orFilters.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
 
     const topMatches = await UserProfile.aggregate([
-      { $match: { userId: { $ne: currentUserId } } },
+      {
+        $match: {
+          userId: { $ne: currentUserId },
+          $or: orFilters,
+        },
+      },
       {
         $lookup: {
           from: "userauths",
@@ -236,57 +222,14 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
       { $unwind: "$auth" },
       { $match: { "auth.isVerified": true } },
       {
-        $lookup: {
-          from: "usersettings",
-          localField: "userId",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      { $unwind: "$settings" },
-
-      // Calculate scores (guarded against null/empty fields)
-      {
         $addFields: {
-          industryMatch: userIndustry
-            ? {
-                $cond: [
-                  {
-                    $eq: [
-                      { $toLower: { $ifNull: ["$industry", ""] } },
-                      userIndustry,
-                    ],
-                  },
-                  10,
-                  0,
-                ],
-              }
+          programmeMatch: currentProg
+            ? { $cond: [{ $eq: ["$programmeTitle", currentProg] }, 5, 0] }
             : 0,
-          programmeMatch:
-            currentProfile.programmeTitle &&
-            currentProfile.programmeTitle.trim() !== ""
-              ? {
-                  $cond: [
-                    { $eq: ["$programmeTitle", currentProfile.programmeTitle] },
-                    3,
-                    0,
-                  ],
-                }
+          yearMatch:
+            currentYear > 0
+              ? { $cond: [{ $eq: ["$yearOfAttendance", currentYear] }, 3, 0] }
               : 0,
-          yearMatch: currentProfile.yearOfAttendance
-            ? {
-                $cond: [
-                  {
-                    $eq: [
-                      "$yearOfAttendance",
-                      currentProfile.yearOfAttendance,
-                    ],
-                  },
-                  2,
-                  0,
-                ],
-              }
-            : 0,
           skillMatch:
             userSkills.length > 0
               ? {
@@ -308,27 +251,20 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
       {
         $addFields: {
           matchScore: {
-            $add: [
-              "$industryMatch",
-              "$programmeMatch",
-              "$yearMatch",
-              "$skillMatch",
-            ],
+            $add: ["$programmeMatch", "$yearMatch", "$skillMatch"],
           },
         },
       },
       { $match: { matchScore: { $gt: 0 } } },
-      { $sort: { matchScore: -1 } },
+      { $sort: { matchScore: -1, "auth.isOnline": -1 } },
       { $limit: 15 },
-
-      // ✅ REAL-TIME MUTUAL CONNECTIONS LOGIC (For Highlights)
       {
         $lookup: {
           from: "userprofiles",
           let: {
             targetUserId: "$userId",
             targetYear: "$yearOfAttendance",
-            targetIndustry: "$industry",
+            targetProg: "$programmeTitle",
           },
           pipeline: [
             {
@@ -339,24 +275,33 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
                     { $ne: ["$userId", "$$targetUserId"] },
                     {
                       $or: [
-                        { $eq: ["$yearOfAttendance", currentYear] },
                         {
                           $and: [
-                            { $eq: ["$industry", currentInd] },
-                            { $ne: ["$industry", null] },
-                            { $ne: ["$industry", ""] },
+                            { $gt: [currentYear, 0] },
+                            { $eq: ["$yearOfAttendance", currentYear] },
+                          ],
+                        },
+                        {
+                          $and: [
+                            { $ne: [currentProg, ""] },
+                            { $eq: ["$programmeTitle", currentProg] },
                           ],
                         },
                       ],
                     },
                     {
                       $or: [
-                        { $eq: ["$yearOfAttendance", "$$targetYear"] },
                         {
                           $and: [
-                            { $eq: ["$industry", "$$targetIndustry"] },
-                            { $ne: ["$$targetIndustry", null] },
-                            { $ne: ["$$targetIndustry", ""] },
+                            { $ne: ["$$targetYear", null] },
+                            { $eq: ["$yearOfAttendance", "$$targetYear"] },
+                          ],
+                        },
+                        {
+                          $and: [
+                            { $ne: ["$$targetProg", null] },
+                            { $ne: ["$$targetProg", ""] },
+                            { $eq: ["$programmeTitle", "$$targetProg"] },
                           ],
                         },
                       ],
@@ -366,7 +311,6 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
               },
             },
             { $limit: 5 },
-            // ✅ FIX: Included `userId` and `_id` here as well
             {
               $project: {
                 _id: "$userId",
@@ -381,22 +325,20 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
           as: "mutualConnections",
         },
       },
-
       {
         $project: {
           _id: "$userId",
+          userId: 1,
           fullName: 1,
           jobTitle: 1,
           organization: 1,
           profilePicture: 1,
-          industry: 1,
           skills: 1,
-          city: 1,
           programmeTitle: 1,
+          customProgramme: 1,
           yearOfAttendance: 1,
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
-          isOpenToMentorship: "$settings.isOpenToMentorship",
           matchScore: 1,
           mutualConnections: 1,
         },
@@ -666,7 +608,7 @@ router.get("/:userId", verifyToken, async (req, res) => {
       UserSettings.findOne({ userId: req.params.userId }),
     ]);
 
-    if (!profile || !auth)
+    if (!profile || !auth || auth.isVerified === false)
       return res.status(404).json({ message: "User not found" });
 
     const profileObj = profile.toObject();
@@ -697,8 +639,14 @@ router.get("/:userId", verifyToken, async (req, res) => {
 router.get("/verify/:id", verifyIdLimiter, async (req, res) => {
   try {
     const { id } = req.params;
-    // Only convert the first two hyphens (ASC-YYYY-XXXX) so fallback suffixes like FB-1234 stay intact
-    const formattedId = decodeURIComponent(id)
+    let decoded;
+    try {
+      decoded = decodeURIComponent(id);
+    } catch {
+      return res.status(400).json({ message: "Malformed ID" });
+    }
+    // Only convert the first two hyphens (ASC-YYYY-XXXX) so fallback suffixes like FALLBACK-... stay intact
+    const formattedId = decoded
       .trim()
       .replace(/^([^-]+)-([^-]+)-/, "$1/$2/");
 

@@ -1,6 +1,6 @@
 const router = require("express").Router();
 const mongoose = require("mongoose");
-const rateLimit = require("express-rate-limit");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 require("../config/cloudinary");
@@ -8,11 +8,19 @@ const cloudinary = require("cloudinary").v2;
 const UpdatePost = require("../models/UpdatePost");
 const UserProfile = require("../models/UserProfile");
 const UserAuth = require("../models/UserAuth");
+const AppError = require("../utils/AppError");
 const verifyToken = require("./verifyToken");
 const {
   sendPersonalNotification,
   sendBroadcastNotification,
 } = require("../utils/notificationHandler");
+
+const ALLOWED_UPDATE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+]);
 
 const updatesStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
@@ -25,11 +33,27 @@ const updatesStorage = new CloudinaryStorage({
 const upload = multer({
   storage: updatesStorage,
   limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB per image
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_UPDATE_MIMES.has((file.mimetype || "").toLowerCase())) {
+      return cb(new AppError("Only JPG, PNG, and WebP images are allowed.", 400));
+    }
+    cb(null, true);
+  },
 });
+
+const cleanupUpdateUploads = async (files) => {
+  if (!Array.isArray(files) || files.length === 0) return;
+  await Promise.allSettled(
+    files
+      .filter((f) => f && f.filename)
+      .map((f) => cloudinary.uploader.destroy(f.filename)),
+  );
+};
 
 const postCreateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
+  keyGenerator: (req) => req.user?._id?.toString() || ipKeyGenerator(req.ip),
   message: { message: "You are posting too quickly. Please wait a moment." },
   standardHeaders: true,
   legacyHeaders: false,
@@ -59,7 +83,14 @@ router.post(
 
     const cleanText = typeof text === "string" ? text.trim() : "";
     if (!cleanText && mediaUrls.length === 0) {
+      await cleanupUpdateUploads(req.files);
       return res.status(400).json({ message: "Post cannot be empty." });
+    }
+    if (cleanText.length > 1000) {
+      await cleanupUpdateUploads(req.files);
+      return res
+        .status(400)
+        .json({ message: "Post cannot exceed 1000 characters." });
     }
 
     const newPost = new UpdatePost({
@@ -118,6 +149,7 @@ router.post(
       },
     });
   } catch (err) {
+    await cleanupUpdateUploads(req.files);
     res.status(500).json({ message: err.message });
   }
 });
@@ -255,44 +287,48 @@ router.put("/:id/like", verifyToken, async (req, res) => {
     }
 
     const userId = req.user._id;
-    const post = await UpdatePost.findOne({
-      _id: req.params.id,
-      isBlocked: false,
-    }).select("authorId likes");
-    if (!post) return res.status(404).json({ message: "Post not found" });
-
-    const hasLiked = post.likes.some(
-      (id) => id.toString() === userId.toString(),
-    );
-
-    const updatedPost = await UpdatePost.findByIdAndUpdate(
-      req.params.id,
-      hasLiked
-        ? { $pull: { likes: userId } }
-        : { $addToSet: { likes: userId } },
+    // Atomic like attempt first: only matches if not already liked
+    let updatedPost = await UpdatePost.findOneAndUpdate(
+      { _id: req.params.id, isBlocked: false, likes: { $ne: userId } },
+      { $addToSet: { likes: userId } },
       { new: true },
-    ).select("likes");
+    ).select("authorId likes");
 
-    if (!hasLiked && post.authorId.toString() !== userId.toString()) {
-      try {
-        const likerProfile = await UserProfile.findOne({ userId });
-        const likerName = likerProfile ? likerProfile.fullName : "Someone";
+    let isNowLiked = true;
 
-        await sendPersonalNotification(
-          post.authorId.toString(),
-          "New Like ❤️",
-          `${likerName} liked your post.`,
-          { type: "post_like", postId: post._id.toString() },
-        );
-      } catch (e) {
-        console.error("Like notification failed", e);
-      }
+    if (!updatedPost) {
+      // Already liked -> atomically unlike
+      updatedPost = await UpdatePost.findOneAndUpdate(
+        { _id: req.params.id, isBlocked: false, likes: userId },
+        { $pull: { likes: userId } },
+        { new: true },
+      ).select("authorId likes");
+      isNowLiked = false;
+    }
+
+    if (!updatedPost) {
+      return res.status(404).json({ message: "Post not found" });
+    }
+
+    if (isNowLiked && updatedPost.authorId.toString() !== userId.toString()) {
+      UserProfile.findOne({ userId })
+        .select("fullName")
+        .lean()
+        .then((likerProfile) =>
+          sendPersonalNotification(
+            updatedPost.authorId.toString(),
+            "New Like ❤️",
+            `${likerProfile?.fullName || "Someone"} liked your post.`,
+            { type: "post_like", postId: updatedPost._id.toString() },
+          ),
+        )
+        .catch((e) => console.error("Like notification failed", e));
     }
 
     res.status(200).json({
       success: true,
-      likesCount: updatedPost ? updatedPost.likes.length : post.likes.length,
-      isLikedByMe: !hasLiked,
+      likesCount: updatedPost.likes.length,
+      isLikedByMe: isNowLiked,
     });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -364,20 +400,20 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
         .json({ message: "Comment cannot exceed 500 characters" });
     }
 
-    const post = await UpdatePost.findOne({
-      _id: req.params.id,
-      isBlocked: false,
-    });
-    if (!post) return res.status(404).json({ message: "Post not found" });
-
+    const commentId = new mongoose.Types.ObjectId();
     const newComment = {
+      _id: commentId,
       userId: req.user._id,
       text: cleanText,
       createdAt: new Date(),
     };
 
-    post.comments.push(newComment);
-    await post.save();
+    const post = await UpdatePost.findOneAndUpdate(
+      { _id: req.params.id, isBlocked: false },
+      { $push: { comments: newComment } },
+      { new: true },
+    ).select("authorId comments");
+    if (!post) return res.status(404).json({ message: "Post not found" });
 
     const [profile, auth] = await Promise.all([
       UserProfile.findOne({ userId: req.user._id }),
@@ -432,7 +468,14 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
 router.delete("/:id/comments/:commentId", verifyToken, async (req, res) => {
   try {
     const { id, commentId } = req.params;
-    const post = await UpdatePost.findById(id);
+    if (
+      !mongoose.Types.ObjectId.isValid(id) ||
+      !mongoose.Types.ObjectId.isValid(commentId)
+    ) {
+      return res.status(400).json({ message: "Invalid ID" });
+    }
+
+    const post = await UpdatePost.findOne({ _id: id, isBlocked: false });
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     const comment = post.comments.id(commentId);
@@ -446,8 +489,10 @@ router.delete("/:id/comments/:commentId", verifyToken, async (req, res) => {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
-    comment.deleteOne();
-    await post.save();
+    await UpdatePost.updateOne(
+      { _id: id },
+      { $pull: { comments: { _id: commentId } } },
+    );
 
     res.json({ success: true, message: "Comment deleted" });
   } catch (err) {
@@ -461,9 +506,25 @@ router.delete("/:id/comments/:commentId", verifyToken, async (req, res) => {
 router.put("/:id/comments/:commentId", verifyToken, async (req, res) => {
   try {
     const { id, commentId } = req.params;
-    const { text } = req.body;
+    if (
+      !mongoose.Types.ObjectId.isValid(id) ||
+      !mongoose.Types.ObjectId.isValid(commentId)
+    ) {
+      return res.status(400).json({ message: "Invalid ID" });
+    }
 
-    const post = await UpdatePost.findById(id);
+    const cleanText =
+      typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!cleanText) {
+      return res.status(400).json({ message: "Comment cannot be empty" });
+    }
+    if (cleanText.length > 500) {
+      return res
+        .status(400)
+        .json({ message: "Comment cannot exceed 500 characters" });
+    }
+
+    const post = await UpdatePost.findOne({ _id: id, isBlocked: false });
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     const comment = post.comments.id(commentId);
@@ -473,13 +534,10 @@ router.put("/:id/comments/:commentId", verifyToken, async (req, res) => {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
-    const cleanText = typeof text === "string" ? text.trim() : "";
-    if (!cleanText) {
-      return res.status(400).json({ message: "Comment cannot be empty" });
-    }
-
-    comment.text = cleanText;
-    await post.save();
+    await UpdatePost.updateOne(
+      { _id: id, "comments._id": commentId },
+      { $set: { "comments.$.text": cleanText } },
+    );
 
     res.json({ success: true, message: "Comment updated" });
   } catch (err) {
@@ -492,16 +550,31 @@ router.put("/:id/comments/:commentId", verifyToken, async (req, res) => {
 // =========================================================
 router.put("/:id", verifyToken, async (req, res) => {
   try {
-    const { text } = req.body;
-    const post = await UpdatePost.findById(req.params.id);
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
+    const cleanText =
+      typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    if (!cleanText) {
+      return res.status(400).json({ message: "Post text cannot be empty." });
+    }
+    if (cleanText.length > 1000) {
+      return res
+        .status(400)
+        .json({ message: "Post cannot exceed 1000 characters." });
+    }
 
+    const post = await UpdatePost.findOne({
+      _id: req.params.id,
+      isBlocked: false,
+    });
     if (!post) return res.status(404).json({ message: "Post not found" });
 
     if (post.authorId.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
-    post.text = text || post.text;
+    post.text = cleanText;
     await post.save();
 
     res.json({ success: true, message: "Post updated", post });
@@ -515,6 +588,9 @@ router.put("/:id", verifyToken, async (req, res) => {
 // =========================================================
 router.delete("/:id", verifyToken, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid post ID" });
+    }
     const post = await UpdatePost.findById(req.params.id);
     if (!post) return res.status(404).json({ message: "Post not found" });
 

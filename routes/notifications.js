@@ -1,5 +1,6 @@
 const router = require("express").Router();
-const UserAuth = require("../models/UserAuth"); // ✅ Correct Model
+const mongoose = require("mongoose");
+const UserAuth = require("../models/UserAuth");
 const Notification = require("../models/Notification");
 const verify = require("./verifyToken");
 const Joi = require("joi");
@@ -8,11 +9,10 @@ const Joi = require("joi");
 // 1. SAVE FCM TOKEN (Optimized)
 // ==========================================
 router.post("/save-token", verify, async (req, res) => {
-  // 1. Validate Input
   const schema = Joi.object({
-    fcmToken: Joi.string().allow(null, ""),
-    token: Joi.string().allow(null, ""),
-  }).unknown(true);
+    fcmToken: Joi.string().max(512).allow(null, ""),
+    token: Joi.string().max(512).allow(null, ""),
+  });
 
   const { error } = schema.validate(req.body);
 
@@ -134,23 +134,26 @@ router.get("/unread-count", verify, async (req, res) => {
 // ==========================================
 router.put("/:id/read", verify, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid ID" });
+    }
     const notification = await Notification.findById(req.params.id);
     if (!notification) return res.status(404).json({ message: "Not found" });
 
     if (notification.isBroadcast) {
-      // For broadcasts, we add user ID to the 'readBy' array
       await Notification.findByIdAndUpdate(req.params.id, {
         $addToSet: { readBy: req.user._id },
       });
+    } else if (
+      notification.recipientId &&
+      notification.recipientId.toString() === req.user._id.toString()
+    ) {
+      notification.isRead = true;
+      await notification.save();
     } else {
-      // For personal messages, we just flip the boolean
-      if (
-        notification.recipientId &&
-        notification.recipientId.toString() === req.user._id.toString()
-      ) {
-        notification.isRead = true;
-        await notification.save();
-      }
+      return res
+        .status(403)
+        .json({ success: false, message: "Unauthorized notification access." });
     }
     res.json({ success: true, message: "Marked as read" });
   } catch (err) {
@@ -181,6 +184,9 @@ router.delete("/clear/all", verify, async (req, res) => {
 // ==========================================
 router.delete("/:id", verify, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid ID" });
+    }
     const notification = await Notification.findOne({
       _id: req.params.id,
       $or: [{ recipientId: req.user._id }, { isBroadcast: true }],

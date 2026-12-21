@@ -4,6 +4,10 @@ const logger = require("./logger");
 // strictly maintained. Express requires all 4 arguments to recognize this as an
 // error handler, even if 'next' is never invoked inside the function.
 const errorHandler = (err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
   let statusCode = err.statusCode || 500;
   let message = err.message || "Something went wrong.";
   let isOperational = Boolean(err.isOperational);
@@ -11,7 +15,7 @@ const errorHandler = (err, req, res, next) => {
   // Normalize common Mongoose, Multer, and JWT errors into safe 4xx responses
   if (err.name === "CastError") {
     statusCode = 400;
-    message = `Invalid ${err.path}: ${err.value}`;
+    message = `Invalid ${err.path || "identifier"}.`;
     isOperational = true;
   } else if (err.name === "ValidationError") {
     statusCode = 400;
@@ -41,7 +45,7 @@ const errorHandler = (err, req, res, next) => {
   const logLine = `${statusCode} - ${err.message} - ${req.originalUrl} - ${req.method} - ${req.ip}`;
 
   if (statusCode >= 500) {
-    logger.error(logLine);
+    logger.error(`${logLine}\n${err.stack || ""}`);
   } else {
     logger.warn(logLine);
   }

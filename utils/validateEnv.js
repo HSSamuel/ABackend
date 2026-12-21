@@ -17,25 +17,39 @@ const validateEnv = () => {
   const missing = requiredEnv.filter((env) => !process.env[env]);
 
   if (missing.length > 0) {
-    const msg = `❌ CRITICAL ERROR: Missing environment variables: ${missing.join(", ")}`;
-    console.error(msg);
-    logger.error(msg);
+    logger.error(
+      `❌ CRITICAL ERROR: Missing environment variables: ${missing.join(", ")}`,
+    );
     process.exit(1);
   }
 
-  const hasCloudinary =
-    Boolean(process.env.CLOUDINARY_URL) ||
-    Boolean(
-      (process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUD_NAME) &&
-        (process.env.CLOUDINARY_API_KEY || process.env.CLOUD_API_KEY) &&
-        (process.env.CLOUDINARY_API_SECRET || process.env.CLOUD_API_SECRET),
+  if (process.env.JWT_SECRET === process.env.REFRESH_SECRET) {
+    logger.error(
+      "❌ CRITICAL ERROR: JWT_SECRET and REFRESH_SECRET must be distinct values.",
     );
+    process.exit(1);
+  }
+
+  if (
+    process.env.NODE_ENV === "production" &&
+    (process.env.JWT_SECRET.length < 32 ||
+      process.env.REFRESH_SECRET.length < 32)
+  ) {
+    logger.warn(
+      "⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.",
+    );
+  }
+
+  const hasCloudinary = Boolean(
+    process.env.CLOUDINARY_CLOUD_NAME &&
+      process.env.CLOUDINARY_API_KEY &&
+      process.env.CLOUDINARY_API_SECRET,
+  );
 
   if (!hasCloudinary) {
-    const msg =
-      "⚠️ WARNING: Cloudinary environment variables not detected. Image uploads may fail.";
-    console.warn(msg);
-    logger.warn(msg);
+    logger.warn(
+      "⚠️ WARNING: Missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, or CLOUDINARY_API_SECRET. Image uploads will fail.",
+    );
   }
 
   try {
@@ -48,9 +62,9 @@ const validateEnv = () => {
       throw new Error("Missing project_id or private_key");
     }
   } catch (err) {
-    const msg = `❌ CRITICAL ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON or base64 JSON (${err.message})`;
-    console.error(msg);
-    logger.error(msg);
+    logger.error(
+      `❌ CRITICAL ERROR: FIREBASE_SERVICE_ACCOUNT is not valid JSON or base64 JSON (${err.message})`,
+    );
     process.exit(1);
   }
 

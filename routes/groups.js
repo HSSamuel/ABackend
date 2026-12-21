@@ -1,21 +1,25 @@
 // backend/routes/groups.js
 const router = require("express").Router();
+const mongoose = require("mongoose");
 const Group = require("../models/Group");
 const GroupFile = require("../models/GroupFile");
 const UserProfile = require("../models/UserProfile");
 const Conversation = require("../models/Conversation");
+const AppError = require("../utils/AppError");
 const verifyToken = require("./verifyToken");
-const {
-  sendBroadcastNotification,
-  sendPersonalNotification,
-} = require("../utils/notificationHandler");
+const { sendPersonalNotification } = require("../utils/notificationHandler");
 
-// Cloudinary & Multer Config
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const cloudinary = require("../config/cloudinary").cloudinary;
 
-// --- Config 1: Group Icons (Images Only, 5 MB Max) ---
+const ALLOWED_ICON_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+]);
+
 const iconStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
@@ -26,11 +30,22 @@ const iconStorage = new CloudinaryStorage({
 const uploadIcon = multer({
   storage: iconStorage,
   limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!ALLOWED_ICON_MIMES.has((file.mimetype || "").toLowerCase())) {
+      return cb(new AppError("Only JPG, PNG, and WebP images are allowed.", 400));
+    }
+    cb(null, true);
+  },
 });
 
-// --- Config 2: Group Documents (Safe Docs Only, 15 MB Max) ---
 const ALLOWED_GROUP_DOCS =
   /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip|jpg|jpeg|png|webp)$/i;
+const BLOCKED_DOC_MIMES = new Set([
+  "text/html",
+  "image/svg+xml",
+  "application/javascript",
+  "text/javascript",
+]);
 
 const docStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
@@ -53,8 +68,11 @@ const uploadDoc = multer({
   storage: docStorage,
   limits: { fileSize: 15 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (!ALLOWED_GROUP_DOCS.test(file.originalname)) {
-      return cb(new Error("Unsupported document format."));
+    if (
+      !ALLOWED_GROUP_DOCS.test(file.originalname || "") ||
+      BLOCKED_DOC_MIMES.has((file.mimetype || "").toLowerCase())
+    ) {
+      return cb(new AppError("Unsupported document format.", 400));
     }
     cb(null, true);
   },
@@ -76,6 +94,9 @@ const isUserMember = (group, userId) => {
 
 const verifyGroupMember = async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group ID." });
+    }
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: "Group not found" });
     if (!isUserMember(group, req.user._id) && !req.user.isAdmin) {
@@ -92,6 +113,9 @@ const verifyGroupMember = async (req, res, next) => {
 
 const verifyGroupAdmin = async (req, res, next) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group ID." });
+    }
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: "Group not found" });
     if (!isUserAdmin(group, req.user._id) && !req.user.isAdmin) {
@@ -207,7 +231,7 @@ router.post(
   },
 );
 
-// Get Documents
+// Get Documents (Enriched with uploader name instead of exposing email)
 router.get(
   "/:groupId/documents",
   verifyToken,
@@ -215,10 +239,30 @@ router.get(
   async (req, res) => {
     try {
       const files = await GroupFile.find({ groupId: req.params.groupId })
-        .populate("uploader", "email _id")
-        .sort({ createdAt: -1 });
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean();
 
-      res.json({ success: true, data: files });
+      const uploaderIds = [
+        ...new Set(files.map((f) => f.uploader?.toString()).filter(Boolean)),
+      ];
+      const profiles = await UserProfile.find({ userId: { $in: uploaderIds } })
+        .select("userId fullName")
+        .lean();
+      const profileMap = {};
+      profiles.forEach((p) => (profileMap[p.userId.toString()] = p.fullName));
+
+      const enriched = files.map((f) => {
+        const uid = f.uploader?.toString();
+        return {
+          ...f,
+          uploader: uid
+            ? { _id: f.uploader, fullName: profileMap[uid] || "Member" }
+            : null,
+        };
+      });
+
+      res.json({ success: true, data: enriched });
     } catch (err) {
       res.status(500).json({ message: err.message });
     }
@@ -232,6 +276,9 @@ router.delete(
   verifyGroupMember,
   async (req, res) => {
     try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.docId)) {
+        return res.status(400).json({ message: "Invalid document ID." });
+      }
       const file = await GroupFile.findOne({
         _id: req.params.docId,
         groupId: req.params.groupId,
@@ -379,57 +426,63 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
 });
 
 // Remove Member
-router.put("/:groupId/remove-member", verifyToken, async (req, res) => {
-  try {
-    const { targetUserId } = req.body;
-    const group = await Group.findById(req.params.groupId);
-    if (!group) return res.status(404).json({ message: "Group not found" });
-
-    if (!isUserAdmin(group, req.user._id)) {
-      return res
-        .status(403)
-        .json({ message: "Only Group Admins can remove members." });
-    }
-
-    group.members = group.members.filter(
-      (id) => id.toString() !== targetUserId,
-    );
-    if (group.admins)
-      group.admins = group.admins.filter(
-        (id) => id.toString() !== targetUserId,
-      );
-    await group.save();
-
-    await Conversation.updateOne(
-      { groupId: req.params.groupId },
-      { $pull: { participants: targetUserId } },
-    );
-
-    if (req.io) {
-      req.io.to(targetUserId).emit("removed_from_group", {
-        groupId: req.params.groupId,
-        groupName: group.name,
-      });
-    }
-
-    // ✅ NOTIFY REMOVED USER
+router.put(
+  "/:groupId/remove-member",
+  verifyToken,
+  verifyGroupAdmin,
+  async (req, res) => {
     try {
-      await sendPersonalNotification(
-        targetUserId,
+      const { targetUserId } = req.body || {};
+      if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId)) {
+        return res.status(400).json({ message: "Valid targetUserId is required." });
+      }
+      const group = req.group;
+      const targetStr = targetUserId.toString();
+
+      if (
+        isUserAdmin(group, targetStr) &&
+        (group.admins || []).length <= 1 &&
+        !req.user.isAdmin
+      ) {
+        return res.status(400).json({
+          message: "Cannot remove the last remaining group admin.",
+        });
+      }
+
+      group.members = group.members.filter((id) => id.toString() !== targetStr);
+      if (group.admins) {
+        group.admins = group.admins.filter((id) => id.toString() !== targetStr);
+      }
+      await group.save();
+
+      await Conversation.updateOne(
+        { groupId: req.params.groupId },
+        { $pull: { participants: targetUserId } },
+      );
+
+      if (req.io) {
+        req.io.to(targetStr).emit("removed_from_group", {
+          groupId: req.params.groupId,
+          groupName: group.name,
+        });
+        // Immediately evict removed user's sockets from live group broadcasts
+        req.io.in(targetStr).socketsLeave(req.params.groupId.toString());
+      }
+
+      sendPersonalNotification(
+        targetStr,
         "Group Alert",
         `You have been removed from the group: ${group.name}`,
-      );
-    } catch (e) {
-      console.error("Remove member notification failed", e);
+      ).catch((e) => console.error("Remove member notification failed", e));
+
+      res.json({ success: true, message: "User removed from group." });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
     }
+  },
+);
 
-    res.json({ success: true, message: "User removed from group." });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
-// Get Notices
+// Get Notices (Enriched with poster name instead of email)
 router.get(
   "/:groupId/notices",
   verifyToken,
@@ -438,12 +491,32 @@ router.get(
     try {
       const group = await Group.findById(req.params.groupId)
         .select("notices")
-        .populate("notices.postedBy", "email");
+        .lean();
       if (!group) return res.status(404).json({ message: "Group not found" });
-      const sortedNotices = group.notices.sort(
-        (a, b) => b.createdAt - a.createdAt,
+
+      const notices = [...(group.notices || [])].sort(
+        (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
       );
-      res.json({ success: true, data: sortedNotices });
+      const posterIds = [
+        ...new Set(notices.map((n) => n.postedBy?.toString()).filter(Boolean)),
+      ];
+      const profiles = await UserProfile.find({ userId: { $in: posterIds } })
+        .select("userId fullName")
+        .lean();
+      const profileMap = {};
+      profiles.forEach((p) => (profileMap[p.userId.toString()] = p.fullName));
+
+      const enriched = notices.map((n) => {
+        const uid = n.postedBy?.toString();
+        return {
+          ...n,
+          postedBy: uid
+            ? { _id: n.postedBy, fullName: profileMap[uid] || "Admin" }
+            : null,
+        };
+      });
+
+      res.json({ success: true, data: enriched });
     } catch (err) {
       res.status(500).json({ message: err.message });
     }
@@ -451,47 +524,53 @@ router.get(
 );
 
 // Post Notice
-router.post("/:groupId/notices", verifyToken, async (req, res) => {
-  try {
-    const { title, content } = req.body;
-    const group = await Group.findById(req.params.groupId);
-    if (!group) return res.status(404).json({ message: "Group not found" });
+router.post(
+  "/:groupId/notices",
+  verifyToken,
+  verifyGroupAdmin,
+  async (req, res) => {
+    try {
+      const title =
+        typeof req.body?.title === "string" ? req.body.title.trim() : "";
+      const content =
+        typeof req.body?.content === "string" ? req.body.content.trim() : "";
 
-    if (!isUserAdmin(group, req.user._id)) {
-      return res
-        .status(403)
-        .json({ message: "Only Group Admins can post notices." });
-    }
+      if (!title || !content) {
+        return res
+          .status(400)
+          .json({ message: "Title and content are required." });
+      }
+      if (title.length > 200 || content.length > 3000) {
+        return res.status(400).json({ message: "Notice text is too long." });
+      }
 
-    group.notices.push({
-      title,
-      content,
-      postedBy: req.user._id,
-      createdAt: new Date(),
-    });
-    await group.save();
+      const group = req.group;
+      group.notices.push({
+        title,
+        content,
+        postedBy: req.user._id,
+        createdAt: new Date(),
+      });
+      await group.save();
 
     // ✅ NOTIFY GROUP MEMBERS (BROADCAST simulation via socket loop or similar)
     // Since `sendBroadcastNotification` sends to ALL users, we need to iterate here
     // or improve `notificationHandler` to accept a list of IDs.
     // For now, we will use `sendPersonalNotification` in a loop for the members.
-    try {
-      const membersToNotify = group.members.filter(
-        (id) => id.toString() !== req.user._id,
-      );
+    const membersToNotify = group.members.filter(
+      (id) => id.toString() !== req.user._id.toString(),
+    );
 
-      // We process this asynchronously so we don't block the response
-      membersToNotify.forEach(async (memberId) => {
-        await sendPersonalNotification(
+    Promise.allSettled(
+      membersToNotify.map((memberId) =>
+        sendPersonalNotification(
           memberId.toString(),
           `Notice: ${group.name}`,
           title,
           { route: "group_info", id: group._id.toString() },
-        );
-      });
-    } catch (e) {
-      console.error("Notice notification failed", e);
-    }
+        ),
+      ),
+    ).catch((e) => console.error("Notice notification failed", e));
 
     res.json({ success: true, message: "Notice posted successfully!" });
   } catch (err) {
@@ -500,77 +579,88 @@ router.post("/:groupId/notices", verifyToken, async (req, res) => {
 });
 
 // Delete Notice
-router.delete("/:groupId/notices/:noticeId", verifyToken, async (req, res) => {
-  try {
-    const group = await Group.findById(req.params.groupId);
-    if (!group) return res.status(404).json({ message: "Group not found" });
+router.delete(
+  "/:groupId/notices/:noticeId",
+  verifyToken,
+  verifyGroupMember,
+  async (req, res) => {
+    try {
+      const group = req.group;
+      const notice = group.notices.id(req.params.noticeId);
+      if (!notice) return res.status(404).json({ message: "Notice not found" });
 
-    const notice = group.notices.id(req.params.noticeId);
-    if (!notice) return res.status(404).json({ message: "Notice not found" });
+      const isPoster =
+        notice.postedBy &&
+        notice.postedBy.toString() === req.user._id.toString();
+      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
 
-    const isPoster =
-      notice.postedBy && notice.postedBy.toString() === req.user._id;
-    const isAdmin = isUserAdmin(group, req.user._id);
+      if (!isPoster && !isAdmin) {
+        return res
+          .status(403)
+          .json({ message: "Unauthorized to delete this notice." });
+      }
 
-    if (!isPoster && !isAdmin)
-      return res
-        .status(403)
-        .json({ message: "Unauthorized to delete this notice." });
-
-    group.notices.pull(req.params.noticeId);
-    await group.save();
-    res.json({ success: true, message: "Notice deleted." });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+      group.notices.pull(req.params.noticeId);
+      await group.save();
+      res.json({ success: true, message: "Notice deleted." });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
+    }
+  },
+);
 
 // Edit Notice
-router.put("/:groupId/notices/:noticeId", verifyToken, async (req, res) => {
-  try {
-    const { title, content } = req.body;
-    const group = await Group.findById(req.params.groupId);
-    if (!group) return res.status(404).json({ message: "Group not found" });
+router.put(
+  "/:groupId/notices/:noticeId",
+  verifyToken,
+  verifyGroupMember,
+  async (req, res) => {
+    try {
+      const title =
+        typeof req.body?.title === "string" ? req.body.title.trim() : "";
+      const content =
+        typeof req.body?.content === "string" ? req.body.content.trim() : "";
 
-    const notice = group.notices.id(req.params.noticeId);
-    if (!notice) return res.status(404).json({ message: "Notice not found" });
+      const group = req.group;
+      const notice = group.notices.id(req.params.noticeId);
+      if (!notice) return res.status(404).json({ message: "Notice not found" });
 
-    const isPoster =
-      notice.postedBy && notice.postedBy.toString() === req.user._id;
-    const isAdmin = isUserAdmin(group, req.user._id);
+      const isPoster =
+        notice.postedBy &&
+        notice.postedBy.toString() === req.user._id.toString();
+      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
 
-    if (!isPoster && !isAdmin)
-      return res
-        .status(403)
-        .json({ message: "Unauthorized to edit this notice." });
+      if (!isPoster && !isAdmin) {
+        return res
+          .status(403)
+          .json({ message: "Unauthorized to edit this notice." });
+      }
 
-    if (title) notice.title = title;
-    if (content) notice.content = content;
-    await group.save();
-    res.json({ success: true, message: "Notice updated." });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+      if (title) notice.title = title.slice(0, 200);
+      if (content) notice.content = content.slice(0, 3000);
+      await group.save();
+      res.json({ success: true, message: "Notice updated." });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
+    }
+  },
+);
 
 // Delete Icon
-router.delete("/:groupId/icon", verifyToken, async (req, res) => {
-  try {
-    const group = await Group.findById(req.params.groupId);
-    if (!group) return res.status(404).json({ message: "Group not found" });
-
-    if (!isUserAdmin(group, req.user._id)) {
-      return res
-        .status(403)
-        .json({ message: "Only Admins can remove the icon." });
+router.delete(
+  "/:groupId/icon",
+  verifyToken,
+  verifyGroupAdmin,
+  async (req, res) => {
+    try {
+      const group = req.group;
+      group.icon = "";
+      await group.save();
+      res.json({ success: true, message: "Group icon removed." });
+    } catch (err) {
+      res.status(500).json({ message: err.message });
     }
-
-    group.icon = "";
-    await group.save();
-    res.json({ success: true, message: "Group icon removed." });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+  },
+);
 
 module.exports = router;

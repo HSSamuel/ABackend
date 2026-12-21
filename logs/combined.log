@@ -708,3 +708,30 @@
 {"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-20 21:38:22"}
 {"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-20 21:38:22"}
 {"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-20 21:38:28"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-21 06:48:32"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-21 06:48:32"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-21 06:48:32"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-21 06:48:32"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-21 06:48:36"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-21 06:48:42"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-21 06:48:42"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-21 06:50:42"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-21 06:50:42"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-21 06:50:42"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-21 06:50:42"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-21 06:50:46"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-21 06:50:50"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-21 06:50:50"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-21 06:51:06"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-21 06:51:06"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-21 06:51:06"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-21 06:51:06"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-21 06:51:08"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-21 06:51:25"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-21 06:51:25"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-21 06:51:25"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-21 06:51:25"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-21 06:51:26"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-21 06:51:29"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-21 06:51:29"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-21 06:51:41"}

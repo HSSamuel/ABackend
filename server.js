@@ -7,8 +7,6 @@ const helmet = require("helmet");
 const morgan = require("morgan");
 const rateLimit = require("express-rate-limit");
 const compression = require("compression");
-const swaggerJsDoc = require("swagger-jsdoc");
-const swaggerUi = require("swagger-ui-express");
 const http = require("http");
 
 const validateEnv = require("./utils/validateEnv");
@@ -59,37 +57,28 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  message: {
-    error: "Too many authentication attempts, please try again later.",
-  },
-});
-
 // ==========================================
-// 📖 API DOCUMENTATION
+// 📖 API DOCUMENTATION (Non-Production Only)
 // ==========================================
-const swaggerOptions = {
-  swaggerDefinition: {
-    openapi: "3.0.0",
-    info: {
-      title: "ASCON Alumni API",
-      version: "2.0.0",
-      description: "Official API documentation for the ASCON Alumni Platform",
-    },
-    servers: [
-      {
-        url:
-          process.env.NODE_ENV === "production"
-            ? "https://ascon-st50.onrender.com"
-            : `http://localhost:${process.env.PORT || 5000}`,
-      },
-    ],
-  },
-  apis: [path.join(__dirname, "routes", "*.js")],
-};
 if (process.env.NODE_ENV !== "production") {
+  const swaggerJsDoc = require("swagger-jsdoc");
+  const swaggerUi = require("swagger-ui-express");
+  const swaggerOptions = {
+    swaggerDefinition: {
+      openapi: "3.0.0",
+      info: {
+        title: "ASCON Alumni API",
+        version: "2.0.0",
+        description: "Official API documentation for the ASCON Alumni Platform",
+      },
+      servers: [
+        {
+          url: `http://localhost:${process.env.PORT || 5000}`,
+        },
+      ],
+    },
+    apis: [path.join(__dirname, "routes", "*.js")],
+  };
   const swaggerDocs = swaggerJsDoc(swaggerOptions);
   app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
 }
@@ -140,8 +129,36 @@ app.use(
   }),
 );
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+
+// Express-5-safe NoSQL operator sanitization (strips keys starting with '$' or containing '.')
+const sanitizeMongoKeys = (value) => {
+  if (Array.isArray(value)) {
+    value.forEach(sanitizeMongoKeys);
+  } else if (value && typeof value === "object") {
+    for (const key of Object.keys(value)) {
+      if (key.startsWith("$") || key.includes(".")) {
+        delete value[key];
+      } else {
+        sanitizeMongoKeys(value[key]);
+      }
+    }
+  }
+  return value;
+};
+
+app.use((req, res, next) => {
+  if (req.body && typeof req.body === "object") sanitizeMongoKeys(req.body);
+  if (req.params && typeof req.params === "object") sanitizeMongoKeys(req.params);
+  next();
+});
+
+let ioInstance = null;
+app.use((req, res, next) => {
+  req.io = ioInstance;
+  next();
+});app.use(express.urlencoded({ extended: true }));
 
 const ioPromise = initializeSocket(server, allowedOrigins).catch((err) => {
   logger.error("❌ Socket initialization failed:", err);
@@ -160,6 +177,15 @@ app.get("/", (req, res) => {
   res.status(200).send("ASCON Server is Awake! 🚀");
 });
 
+app.get("/health", (req, res) => {
+  const dbConnected = mongoose.connection.readyState === 1;
+  res.status(dbConnected ? 200 : 503).json({
+    status: dbConnected ? "ok" : "degraded",
+    db: dbConnected ? "connected" : "disconnected",
+    uptime: Math.floor(process.uptime()),
+  });
+});
+
 app.use("/api/", apiLimiter);
 app.use("/api/auth", require("./routes/auth"));
 app.use("/api/directory", require("./routes/directory"));
@@ -176,6 +202,11 @@ app.use("/api/agora", require("./routes/agora"));
 app.use("/api/documents", require("./routes/documents"));
 app.use("/api/config", configRoutes);
 
+// JSON 404 handler for unmatched routes
+app.use((req, res, next) => {
+  next(new AppError(`Route not found: ${req.originalUrl}`, 404));
+});
+
 app.use(errorHandler);
 
 // ==========================================
@@ -183,12 +214,26 @@ app.use(errorHandler);
 // ==========================================
 const PORT = process.env.PORT || 5000;
 
+mongoose.connection.on("error", (err) => {
+  logger.error(`❌ MongoDB runtime error: ${err.message}`);
+});
+mongoose.connection.on("disconnected", () => {
+  logger.warn("⚠️ MongoDB disconnected.");
+});
+
 logger.info("⏳ Attempting to connect to MongoDB...");
 
 mongoose
   .connect(process.env.DB_CONNECT)
   .then(async () => {
     logger.info("✅ Connected to MongoDB Successfully!");
+
+    try {
+      ioInstance = await initializeSocket(server, allowedOrigins);
+    } catch (err) {
+      logger.error("❌ Socket initialization failed:", err);
+      ioInstance = null;
+    }
 
     runWeeklySmartMatch();
 
@@ -212,31 +257,37 @@ const gracefulShutdown = async (signal) => {
 
   logger.info(`\n⚠️ ${signal} received. Initiating graceful shutdown...`);
 
-  server.close(async () => {
-    logger.info("🛑 HTTP server stopped accepting new requests.");
-
-    try {
-      if (typeof closeSocket === "function") {
-        await closeSocket();
-      }
-
-      if (mongoose.connection.readyState === 1) {
-        await mongoose.connection.close(false);
-        logger.info("🛑 MongoDB connection cleanly closed.");
-      }
-
-      logger.info("✅ Graceful shutdown completed. Exiting process.");
-      process.exit(0);
-    } catch (error) {
-      logger.error("❌ Error occurred during graceful shutdown:", error);
-      process.exit(1);
-    }
-  });
-
-  setTimeout(() => {
+  const forceExitTimer = setTimeout(() => {
     logger.error("⏳ Graceful shutdown timed out. Forcing exit.");
     process.exit(1);
-  }, 10000).unref();
+  }, 10000);
+  forceExitTimer.unref();
+
+  try {
+    // 1. Close Socket.IO FIRST so open WebSocket connections don't deadlock server.close()
+    if (typeof closeSocket === "function") {
+      await closeSocket();
+    }
+
+    // 2. Stop accepting new HTTP requests and drop idle keep-alive sockets
+    if (typeof server.closeIdleConnections === "function") {
+      server.closeIdleConnections();
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    logger.info("🛑 HTTP server stopped accepting new requests.");
+
+    // 3. Close MongoDB cleanly
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.close(false);
+      logger.info("🛑 MongoDB connection cleanly closed.");
+    }
+
+    logger.info("✅ Graceful shutdown completed. Exiting process.");
+    process.exit(0);
+  } catch (error) {
+    logger.error("❌ Error occurred during graceful shutdown:", error);
+    process.exit(1);
+  }
 };
 
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));

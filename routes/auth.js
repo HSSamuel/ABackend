@@ -91,6 +91,7 @@ router.post("/logout", verifyToken, logout);
 // ==========================================
 router.get("/app-version", (req, res) => {
   const minVersion = process.env.MIN_APP_VERSION || "2.1.0";
+  res.set("Cache-Control", "no-store");
   res.json({
     success: true,
     data: {

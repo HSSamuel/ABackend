@@ -1,4 +1,5 @@
 const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
 
 module.exports = async function (req, res, next) {
@@ -15,6 +16,14 @@ module.exports = async function (req, res, next) {
   try {
     verified = jwt.verify(token, process.env.JWT_SECRET);
   } catch (err) {
+    return res.status(401).json({ message: "Invalid or Expired Token" });
+  }
+
+  if (
+    !verified?._id ||
+    !mongoose.Types.ObjectId.isValid(verified._id) ||
+    verified.type === "refresh"
+  ) {
     return res.status(401).json({ message: "Invalid or Expired Token" });
   }
 

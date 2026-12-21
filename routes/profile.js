@@ -37,25 +37,31 @@ const calculateProfileCompleteness = (profile) => {
 router.put("/update", verifyToken, (req, res) => {
   const uploadMiddleware = upload.single("profilePicture");
 
+  const cleanupAvatar = async (file) => {
+    if (!file || !file.filename) return;
+    try {
+      await upload.cloudinary.uploader.destroy(file.filename);
+    } catch (_) {}
+  };
+
   uploadMiddleware(req, res, async (err) => {
     if (err) {
-      console.error("❌ UPLOAD CRASH:", err);
-      return res.status(500).json({
-        message: "Image upload failed. Check Cloudinary keys.",
-        error: err.message,
+      const status =
+        err.statusCode || (err.name === "MulterError" ? 400 : 500);
+      return res.status(status).json({
+        message: err.message || "Image upload failed.",
       });
     }
 
     try {
-      // 1. Fetch Current Profile
       const currentProfile = await UserProfile.findOne({
         userId: req.user._id,
       });
       if (!currentProfile) {
+        await cleanupAvatar(req.file);
         return res.status(404).json({ message: "User profile not found" });
       }
 
-      // 2. Sanitize & Validate Year only if explicitly provided
       const hasYearField = Object.prototype.hasOwnProperty.call(
         req.body,
         "yearOfAttendance",
@@ -69,6 +75,7 @@ router.put("/update", verifyToken, (req, res) => {
           const parsed = Number(rawYear);
           const currentYear = new Date().getFullYear();
           if (isNaN(parsed) || parsed < 1973 || parsed > currentYear) {
+            await cleanupAvatar(req.file);
             return res.status(400).json({
               message: `Year of attendance must be between 1973 and ${currentYear}.`,
             });
@@ -77,7 +84,6 @@ router.put("/update", verifyToken, (req, res) => {
         }
       }
 
-      // Generate Alumni ID if missing
       let generatedAlumniId = currentProfile.alumniId;
       let isFirstTimeSetup = false;
 
@@ -86,7 +92,7 @@ router.put("/update", verifyToken, (req, res) => {
         isFirstTimeSetup = true;
       }
 
-      // 3. GROUP & CONVERSATION SYNC LOGIC (Year Change)
+      // 3. GROUP, CONVERSATION & LIVE SOCKET ROOM SYNC (Year Change)
       const oldYear = currentProfile.yearOfAttendance;
       if (newYear && newYear != oldYear) {
         if (oldYear) {
@@ -100,6 +106,11 @@ router.put("/update", verifyToken, (req, res) => {
               { groupId: oldGroup._id },
               { $pull: { participants: req.user._id } },
             );
+            if (req.io) {
+              req.io
+                .in(req.user._id.toString())
+                .socketsLeave(oldGroup._id.toString());
+            }
           }
         }
         const newGroupName = `Class of ${newYear}`;
@@ -118,6 +129,11 @@ router.put("/update", verifyToken, (req, res) => {
             { groupId: newGroup._id },
             { $addToSet: { participants: req.user._id } },
           );
+          if (req.io) {
+            req.io
+              .in(req.user._id.toString())
+              .socketsJoin(newGroup._id.toString());
+          }
         }
       }
 
@@ -171,10 +187,12 @@ router.put("/update", verifyToken, (req, res) => {
         userId: req.user._id,
       });
     } catch (dbError) {
+      await cleanupAvatar(req.file);
       console.error("❌ DATABASE ERROR:", dbError);
+      const status = dbError.name === "ValidationError" ? 400 : 500;
       res
-        .status(500)
-        .json({ message: "Database Error", error: dbError.message });
+        .status(status)
+        .json({ message: dbError.message || "Database Error" });
     }
   });
 });
@@ -229,15 +247,11 @@ router.get("/me", verifyToken, async (req, res) => {
 // =========================================================
 router.put("/welcome-seen", verifyToken, async (req, res) => {
   try {
-    const settings = await UserSettings.findOneAndUpdate(
+    await UserSettings.findOneAndUpdate(
       { userId: req.user._id },
-      { hasSeenWelcome: true },
+      { $set: { hasSeenWelcome: true } },
+      { upsert: true, new: true },
     );
-
-    if (!settings) {
-      return res.status(404).json({ message: "User settings not found" });
-    }
-
     res.status(200).json({ message: "Welcome status updated" });
   } catch (err) {
     res.status(500).json({ message: err.message });

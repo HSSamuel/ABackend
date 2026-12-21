@@ -245,8 +245,9 @@ const initializeSocket = async (server, allowedOrigins = []) => {
       }
     });
 
-    socket.on("check_user_status", async ({ userId: targetId }) => {
+    socket.on("check_user_status", async ({ userId: targetId } = {}) => {
       try {
+        if (!targetId || !mongoose.Types.ObjectId.isValid(targetId)) return;
         const count = await getSocketCount(targetId);
         const isOnline = count > 0;
 
@@ -280,9 +281,17 @@ const initializeSocket = async (server, allowedOrigins = []) => {
             return;
           if (!(await isConversationParticipant(chatId, userId))) return;
 
+          const safeIds = messageIds
+            .slice(0, 100)
+            .filter(
+              (id) =>
+                typeof id === "string" && mongoose.Types.ObjectId.isValid(id),
+            );
+          if (safeIds.length === 0) return;
+
           await Message.updateMany(
             {
-              _id: { $in: messageIds },
+              _id: { $in: safeIds },
               conversationId: chatId,
               sender: { $ne: userId },
             },
@@ -290,7 +299,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           );
           socket.to(chatId).emit("messages_read_update", {
             chatId,
-            messageIds,
+            messageIds: safeIds,
             readerId: userId,
           });
         } catch (error) {
@@ -363,7 +372,15 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
     socket.on("add_reaction", async ({ messageId, emoji } = {}) => {
       try {
-        if (!messageId || !emoji || typeof emoji !== "string") return;
+        if (
+          !messageId ||
+          !mongoose.Types.ObjectId.isValid(messageId) ||
+          !emoji ||
+          typeof emoji !== "string" ||
+          emoji.length > 32
+        ) {
+          return;
+        }
         const msg = await Message.findById(messageId);
         if (!msg) return;
 
@@ -383,27 +400,134 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
         await msg.save();
 
-        io.to(convId).emit("message_reaction_update", {
+        const payload = {
           messageId,
           reactions: msg.reactions,
           conversationId: convId,
-        });
+        };
+        io.to(convId).emit("message_reaction_update", payload);
+
+        const conv = await Conversation.findById(convId)
+          .select("isGroup groupId")
+          .lean();
+        if (conv?.isGroup && conv.groupId) {
+          io.to(conv.groupId.toString()).emit(
+            "message_reaction_update",
+            payload,
+          );
+        }
       } catch (error) {
         logger.error("Reaction Error:", error);
       }
     });
 
     socket.on("call_participant_info", (data) => {
-      socket.to(data.channelName).emit("participant_info", data);
+      if (
+        !data ||
+        typeof data !== "object" ||
+        typeof data.channelName !== "string"
+      ) {
+        return;
+      }
+      const room = data.channelName.trim();
+      if (!room.startsWith("call_") || !socket.rooms.has(room)) {
+        logger.warn(
+          `🚫 Blocked unauthorized call_participant_info for room (${room}) by user ${userId}`,
+        );
+        return;
+      }
+      socket.to(room).emit("participant_info", {
+        ...data,
+        channelName: room,
+        userId,
+      });
     });
+
+    const clearCallTimers = (callData) => {
+      if (!callData) return;
+      if (callData.timer) clearTimeout(callData.timer);
+      if (callData.maxDurationTimer) clearTimeout(callData.maxDurationTimer);
+    };
+
+    const forceEndOngoingCall = async (
+      callKey,
+      channelName,
+      callerId,
+      receiverId,
+      reason,
+    ) => {
+      try {
+        const entry = activeCallTimers.get(callKey);
+        if (entry) {
+          clearCallTimers(entry);
+          activeCallTimers.delete(callKey);
+        }
+
+        if (callerId && receiverId) {
+          io.to(receiverId)
+            .to(callerId)
+            .emit("call_ended", { channelName, reason });
+        }
+
+        const ongoingLog = await CallLog.findOne({
+          channelName,
+          status: { $in: ["initiated", "ongoing"] },
+        }).sort({ createdAt: -1 });
+
+        if (ongoingLog) {
+          const endTime = new Date();
+          const finalStatus =
+            ongoingLog.status === "ongoing" ? "ended" : "missed";
+          const duration =
+            ongoingLog.status === "ongoing" && ongoingLog.startTime
+              ? Math.max(0, Math.round((endTime - ongoingLog.startTime) / 1000))
+              : 0;
+
+          const updatedLog = await CallLog.findByIdAndUpdate(
+            ongoingLog._id,
+            { status: finalStatus, endTime, duration },
+            { new: true },
+          ).lean();
+
+          if (updatedLog) {
+            await _emitEnrichedCallLog(
+              io,
+              null,
+              updatedLog,
+              ongoingLog.caller.toString(),
+              ongoingLog.receiver.toString(),
+            );
+          }
+        }
+      } catch (err) {
+        logger.error(
+          `Error force-terminating call (${channelName}): ${err.message}`,
+        );
+      }
+    };
 
     socket.on(
       "initiate_call",
-      async ({ targetUserId, channelName, callerData }) => {
+      async ({ targetUserId, channelName, callerData } = {}) => {
+        if (
+          !targetUserId ||
+          !mongoose.Types.ObjectId.isValid(targetUserId) ||
+          targetUserId.toString() === userId ||
+          !channelName ||
+          typeof channelName !== "string" ||
+          !channelName.trim().startsWith("call_")
+        ) {
+          return;
+        }
+
+        const safeChannel = channelName.trim();
+        const safeCallerData =
+          callerData && typeof callerData === "object" ? callerData : {};
+
         let isTargetBusy = false;
         let mutualChannel = null;
 
-        for (const [key, callData] of activeCallTimers.entries()) {
+        for (const [, callData] of activeCallTimers.entries()) {
           if (
             callData.caller === targetUserId ||
             callData.receiver === targetUserId
@@ -418,29 +542,34 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           }
         }
 
-        if (mutualChannel && !callerData.isGroupCall) {
+        if (mutualChannel && !safeCallerData.isGroupCall) {
           logger.info(
             `📞 Collision detected! Merging ${userId} into ${mutualChannel}`,
           );
           socket.emit("call_ended", {
-            channelName: channelName,
+            channelName: safeChannel,
             reason: "collision_merge",
             existingChannel: mutualChannel,
           });
           return;
         }
 
-        if (isTargetBusy && !callerData.isGroupCall) {
-          socket.emit("call_ended", { channelName, reason: "user_busy" });
+        if (isTargetBusy && !safeCallerData.isGroupCall) {
+          socket.emit("call_ended", {
+            channelName: safeChannel,
+            reason: "user_busy",
+          });
           return;
         }
 
-        let enrichedCallerData = { ...callerData };
+        let enrichedCallerData = { ...safeCallerData };
 
         try {
           const callerProfile = await UserProfile.findOne({
             userId: userId,
-          }).select("fullName profilePicture");
+          })
+            .select("fullName profilePicture")
+            .lean();
 
           if (callerProfile) {
             enrichedCallerData.callerName =
@@ -449,29 +578,34 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               callerProfile.profilePicture || null;
           }
 
-          if (!callerData.isGroupCall) {
+          if (!safeCallerData.isGroupCall) {
             await CallLog.create({
               caller: userId,
               receiver: targetUserId,
-              channelName: channelName,
-              callType: callerData.isVideoCall ? "video" : "voice",
+              channelName: safeChannel,
+              callType: safeCallerData.isVideoCall ? "video" : "voice",
               status: "initiated",
             });
           }
 
-          const targetUser = await UserAuth.findById(targetUserId);
+          const targetUser = await UserAuth.findById(targetUserId)
+            .select("_id +fcmTokens")
+            .lean();
           if (
             targetUser &&
-            targetUser.fcmTokens &&
-            targetUser.fcmTokens.length > 0
+            Array.isArray(targetUser.fcmTokens) &&
+            targetUser.fcmTokens.length > 0 &&
+            admin.apps &&
+            admin.apps.length > 0
           ) {
             const message = {
               data: {
                 type: "incoming_call",
-                channelName: channelName,
+                channelName: safeChannel,
                 callerId: userId,
-                callerName: enrichedCallerData.callerName,
+                callerName: enrichedCallerData.callerName || "Alumni User",
                 isVideoCall: enrichedCallerData.isVideoCall ? "true" : "false",
+                isGroupCall: enrichedCallerData.isGroupCall ? "true" : "false",
                 callerAvatar: enrichedCallerData.callerAvatar
                   ? String(enrichedCallerData.callerAvatar)
                   : "",
@@ -493,9 +627,9 @@ const initializeSocket = async (server, allowedOrigins = []) => {
                   response.responses.forEach((resp, idx) => {
                     if (
                       !resp.success &&
-                      (resp.error.code ===
+                      (resp.error?.code ===
                         "messaging/invalid-registration-token" ||
-                        resp.error.code ===
+                        resp.error?.code ===
                           "messaging/registration-token-not-registered")
                     ) {
                       failedTokens.push(message.tokens[idx]);
@@ -516,61 +650,84 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
         socket.to(targetUserId).emit("incoming_call", {
           callerId: userId,
-          channelName,
+          channelName: safeChannel,
           callerData: enrichedCallerData,
         });
 
-        const callKey = `${channelName}_${targetUserId}`;
+        const callKey = `${safeChannel}_${targetUserId}`;
+        if (activeCallTimers.has(callKey)) {
+          clearCallTimers(activeCallTimers.get(callKey));
+        }
 
         const ringTimer = setTimeout(async () => {
-          logger.info(
-            `Call Ring Timeout triggered for ${channelName} to user ${targetUserId}`,
-          );
-          io.to(targetUserId)
-            .to(userId)
-            .emit("call_ended", { channelName, reason: "No Answer" });
+          try {
+            logger.info(
+              `Call Ring Timeout triggered for ${safeChannel} to user ${targetUserId}`,
+            );
+            io.to(targetUserId)
+              .to(userId)
+              .emit("call_ended", {
+                channelName: safeChannel,
+                reason: "No Answer",
+              });
 
-          const updatedLog = await CallLog.findOneAndUpdate(
-            { channelName: channelName, status: "initiated" },
-            { status: "missed", endTime: new Date() },
-            { new: true },
-          ).lean();
+            const updatedLog = await CallLog.findOneAndUpdate(
+              { channelName: safeChannel, status: "initiated" },
+              { status: "missed", endTime: new Date() },
+              { new: true },
+            ).lean();
 
-          if (updatedLog) {
-            _emitEnrichedCallLog(io, socket, updatedLog, userId, targetUserId);
+            if (updatedLog) {
+              await _emitEnrichedCallLog(
+                io,
+                socket,
+                updatedLog,
+                userId,
+                targetUserId,
+              );
+            }
+            activeCallTimers.delete(callKey);
+
+            await sendPersonalNotification(targetUserId, "", "", {
+              type: "call_ended",
+              channelName: safeChannel,
+              reason: "No Answer",
+            });
+          } catch (err) {
+            logger.error(`Ring timeout error (${safeChannel}): ${err.message}`);
+            activeCallTimers.delete(callKey);
           }
-          activeCallTimers.delete(callKey);
-
-          sendPersonalNotification(targetUserId, "", "", {
-            type: "call_ended",
-            channelName: channelName,
-            reason: "No Answer",
-          });
         }, MAX_RING_TIME);
 
         activeCallTimers.set(callKey, {
           timer: ringTimer,
           caller: userId,
           receiver: targetUserId,
-          channelName: channelName,
+          channelName: safeChannel,
         });
       },
     );
 
     socket.on("answer_call", async ({ targetUserId, channelName } = {}) => {
-      if (!channelName) return;
+      if (!channelName || typeof channelName !== "string") return;
+      const safeChannel = channelName.trim();
+      let resolvedCallerId = targetUserId;
 
       try {
-        const existingLog = await CallLog.findOne({ channelName: channelName })
+        const existingLog = await CallLog.findOne({ channelName: safeChannel })
           .sort({ createdAt: -1 })
-          .select("caller receiver");
+          .select("caller receiver status");
 
         if (existingLog) {
           const isParticipant =
             existingLog.caller.toString() === userId ||
             existingLog.receiver.toString() === userId;
           if (!isParticipant) return;
+          if (["ended", "missed", "declined"].includes(existingLog.status)) {
+            return;
+          }
 
+          resolvedCallerId = existingLog.caller.toString();
           existingLog.status = "ongoing";
           existingLog.startTime = new Date();
           await existingLog.save();
@@ -579,99 +736,96 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         logger.error("Error answering CallLog:", error);
       }
 
-      if (targetUserId) {
-        socket.to(targetUserId).emit("call_answered", { channelName });
+      if (resolvedCallerId) {
+        socket
+          .to(resolvedCallerId)
+          .emit("call_answered", { channelName: safeChannel });
       }
 
-      const callKey = `${channelName}_${userId}`;
-      const callData = activeCallTimers.get(callKey);
-      if (callData) clearTimeout(callData.timer);
+      const callKey = `${safeChannel}_${userId}`;
+      const existingEntry = activeCallTimers.get(callKey);
+      clearCallTimers(existingEntry);
 
-      const heartbeatTimer = setTimeout(async () => {
+      const heartbeatTimer = setTimeout(() => {
         logger.warn(
-          `Missed heartbeat for ${channelName}. Force terminating stuck call.`,
+          `Missed heartbeat for ${safeChannel}. Force terminating stuck call.`,
         );
-
-        io.to(targetUserId)
-          .to(userId)
-          .emit("call_ended", { channelName, reason: "Connection Lost" });
-
-        const updatedLog = await CallLog.findOneAndUpdate(
-          { channelName: channelName, status: "ongoing" },
-          { status: "ended", endTime: new Date() },
-          { new: true },
-        ).lean();
-
-        if (updatedLog) {
-          _emitEnrichedCallLog(io, socket, updatedLog, targetUserId, userId);
-        }
-        activeCallTimers.delete(callKey);
+        forceEndOngoingCall(
+          callKey,
+          safeChannel,
+          resolvedCallerId,
+          userId,
+          "Connection Lost",
+        );
       }, 60000);
+
+      const maxDurationTimer = setTimeout(() => {
+        logger.info(
+          `Max call duration reached for ${safeChannel}. Ending call.`,
+        );
+        forceEndOngoingCall(
+          callKey,
+          safeChannel,
+          resolvedCallerId,
+          userId,
+          "Max Duration Reached",
+        );
+      }, MAX_CALL_DURATION);
 
       activeCallTimers.set(callKey, {
         timer: heartbeatTimer,
-        caller: targetUserId,
+        maxDurationTimer,
+        caller: resolvedCallerId,
         receiver: userId,
-        channelName: channelName,
+        channelName: safeChannel,
       });
     });
 
-    socket.on("call_heartbeat", ({ channelName }) => {
+    socket.on("call_heartbeat", ({ channelName } = {}) => {
+      if (!channelName || typeof channelName !== "string") return;
+      const safeChannel = channelName.trim();
+
       for (const [key, callData] of activeCallTimers.entries()) {
         if (
-          key.startsWith(`${channelName}_`) &&
+          key.startsWith(`${safeChannel}_`) &&
           (callData.caller === userId || callData.receiver === userId)
         ) {
           clearTimeout(callData.timer);
 
-          const newTimer = setTimeout(async () => {
+          callData.timer = setTimeout(() => {
             logger.warn(
-              `Missed heartbeat for ${channelName}. Force terminating stuck call.`,
+              `Missed heartbeat for ${safeChannel}. Force terminating stuck call.`,
             );
-            io.to(callData.receiver)
-              .to(callData.caller)
-              .emit("call_ended", { channelName, reason: "Connection Lost" });
-
-            const updatedLog = await CallLog.findOneAndUpdate(
-              { channelName: channelName, status: "ongoing" },
-              { status: "ended", endTime: new Date() },
-              { new: true },
-            ).lean();
-
-            if (updatedLog) {
-              _emitEnrichedCallLog(
-                io,
-                null,
-                updatedLog,
-                callData.caller,
-                callData.receiver,
-              );
-            }
-            activeCallTimers.delete(key);
+            forceEndOngoingCall(
+              key,
+              safeChannel,
+              callData.caller,
+              callData.receiver,
+              "Connection Lost",
+            );
           }, 60000);
-
-          callData.timer = newTimer;
         }
       }
     });
 
     socket.on("end_call", async ({ targetUserId, channelName } = {}) => {
-      if (!channelName) return;
+      if (!channelName || typeof channelName !== "string") return;
+      const safeChannel = channelName.trim();
 
       let matchedActiveCall = false;
       for (const [key, callData] of activeCallTimers.entries()) {
         if (
-          key.startsWith(`${channelName}_`) &&
+          key.startsWith(`${safeChannel}_`) &&
           (callData.caller === userId || callData.receiver === userId)
         ) {
           matchedActiveCall = true;
-          clearTimeout(callData.timer);
+          clearCallTimers(callData);
           activeCallTimers.delete(key);
         }
       }
 
       try {
-        const log = await CallLog.findOne({ channelName: channelName }).sort({
+        const log = await CallLog.findOne({ channelName: safeChannel }).sort({
           createdAt: -1,
         });
         if (log) {
@@ -690,7 +844,9 @@ const initializeSocket = async (server, allowedOrigins = []) => {
                 : "declined";
           } else if (log.status === "ongoing") {
             const endTime = new Date();
-            duration = Math.round((endTime - log.startTime) / 1000);
+            duration = log.startTime
+              ? Math.max(0, Math.round((endTime - log.startTime) / 1000))
+              : 0;
             finalStatus = "ended";
           }
 
@@ -701,7 +857,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           ).lean();
 
           if (updatedLog) {
-            _emitEnrichedCallLog(
+            await _emitEnrichedCallLog(
               io,
               socket,
               updatedLog,
@@ -715,41 +871,45 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               ? log.receiver.toString()
               : log.caller.toString();
 
-          socket.to(otherParticipant).emit("call_ended", { channelName });
-          io.to(channelName).emit("call_ended", { channelName });
+          socket
+            .to(otherParticipant)
+            .emit("call_ended", { channelName: safeChannel });
+          io.to(safeChannel).emit("call_ended", { channelName: safeChannel });
 
           sendPersonalNotification(otherParticipant, "", "", {
             type: "call_ended",
-            channelName: channelName,
+            channelName: safeChannel,
             reason: "Caller Ended",
-          });
+          }).catch(() => {});
           return;
         }
       } catch (error) {
         logger.error("Error ending CallLog:", error);
       }
 
-      // Fallback for group calls (no CallLog) — require active call participation
       if (!matchedActiveCall) return;
 
       if (targetUserId) {
-        socket.to(targetUserId).emit("call_ended", { channelName });
+        socket
+          .to(targetUserId)
+          .emit("call_ended", { channelName: safeChannel });
         sendPersonalNotification(targetUserId, "", "", {
           type: "call_ended",
-          channelName: channelName,
+          channelName: safeChannel,
           reason: "Caller Ended",
-        });
+        }).catch(() => {});
       }
-      io.to(channelName).emit("call_ended", { channelName });
+      io.to(safeChannel).emit("call_ended", { channelName: safeChannel });
     });
 
     socket.on("reject_call", async ({ targetUserId, reason } = {}) => {
-      if (!targetUserId) return;
+      if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId))
+        return;
 
       let activeMatch = null;
       for (const [key, data] of activeCallTimers.entries()) {
         if (data.receiver === userId && data.caller === targetUserId) {
-          clearTimeout(data.timer);
+          clearCallTimers(data);
           activeCallTimers.delete(key);
           activeMatch = data;
           break;
@@ -782,10 +942,16 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         ).lean();
 
         if (updatedLog) {
-          _emitEnrichedCallLog(io, socket, updatedLog, targetUserId, userId);
+          await _emitEnrichedCallLog(
+            io,
+            socket,
+            updatedLog,
+            targetUserId,
+            userId,
+          );
         }
 
-        sendPersonalNotification(targetUserId, "", "", {
+        await sendPersonalNotification(targetUserId, "", "", {
           type: "call_rejected",
           channelName: activeMatch.channelName,
           reason: reason || "user_busy",
@@ -796,19 +962,27 @@ const initializeSocket = async (server, allowedOrigins = []) => {
     });
 
     socket.on("disconnect", async () => {
-      for (const [key, callData] of activeCallTimers.entries()) {
-        if (callData.caller === userId || callData.receiver === userId) {
-          clearTimeout(callData.timer);
-
-          const otherUser =
-            callData.caller === userId ? callData.receiver : callData.caller;
-          io.to(otherUser).emit("call_ended", {
-            channelName: callData.channelName,
-            reason: "Connection Lost",
-          });
-
-          activeCallTimers.delete(key);
+      try {
+        const remainingSockets = await getSocketCount(userId);
+        if (remainingSockets === 0) {
+          const matchingEntries = [];
+          for (const [key, callData] of activeCallTimers.entries()) {
+            if (callData.caller === userId || callData.receiver === userId) {
+              matchingEntries.push([key, callData]);
+            }
+          }
+          for (const [key, callData] of matchingEntries) {
+            await forceEndOngoingCall(
+              key,
+              callData.channelName,
+              callData.caller,
+              callData.receiver,
+              "Connection Lost",
+            );
+          }
         }
+      } catch (err) {
+        logger.error(`Disconnect call cleanup error: ${err.message}`);
       }
 
       await handleDisconnect(socket, userId);
@@ -884,14 +1058,21 @@ const handleConnection = async (socket, userId) => {
 };
 
 const handleDisconnect = async (socket, userId) => {
-  const timer = setTimeout(async () => {
-    const count = await getSocketCount(userId);
+  if (disconnectTimers.has(userId)) {
+    clearTimeout(disconnectTimers.get(userId));
+  }
 
-    if (count === 0) {
-      await forceOffline(userId);
+  const timer = setTimeout(async () => {
+    try {
+      const count = await getSocketCount(userId);
+      if (count === 0) {
+        await forceOffline(userId);
+      }
+    } catch (err) {
+      logger.error(`handleDisconnect error (${userId}): ${err.message}`);
+    } finally {
+      disconnectTimers.delete(userId);
     }
-    // Clean up map to prevent memory leaks over time
-    disconnectTimers.delete(userId);
   }, 3000);
 
   disconnectTimers.set(userId, timer);
@@ -911,7 +1092,10 @@ const closeSocket = async () => {
 
   for (const timer of disconnectTimers.values()) clearTimeout(timer);
   disconnectTimers.clear();
-  for (const callData of activeCallTimers.values()) clearTimeout(callData.timer);
+  for (const callData of activeCallTimers.values()) {
+    if (callData.timer) clearTimeout(callData.timer);
+    if (callData.maxDurationTimer) clearTimeout(callData.maxDurationTimer);
+  }
   activeCallTimers.clear();
   if (redisClient && redisClient.isOpen) {
     await redisClient.quit();

@@ -2,19 +2,24 @@ const Counter = require("../models/Counter");
 const crypto = require("crypto");
 const logger = require("./logger");
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function generateAlumniId(year) {
   const maxAttempts = 3;
-  let attempt = 0;
+  const currentYearNum = new Date().getFullYear();
+  const parsedYear = Number(year);
+  const safeYearNum =
+    Number.isInteger(parsedYear) &&
+    parsedYear >= 1973 &&
+    parsedYear <= currentYearNum + 1
+      ? parsedYear
+      : currentYearNum;
 
-  // 1. Determine the Target Year
-  const currentYear = new Date().getFullYear().toString();
-  const targetYear = year ? year.toString() : currentYear;
+  const targetYear = safeYearNum.toString();
   const counterId = `alumni_id_${targetYear}`;
 
-  // 2. Standard Generation Loop
-  while (attempt < maxAttempts) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      // Atomic increment ensures no duplicates even with high concurrency
       const counter = await Counter.findByIdAndUpdate(
         counterId,
         { $inc: { seq: 1 } },
@@ -22,19 +27,19 @@ async function generateAlumniId(year) {
       );
 
       const paddedNum = counter.seq.toString().padStart(4, "0");
-      return `ASC/${targetYear}/${paddedNum}`; // e.g., ASC/2026/0001
+      return `ASC/${targetYear}/${paddedNum}`;
     } catch (error) {
       logger.warn(
         `Error generating Alumni ID (Attempt ${attempt + 1}): ${error.message}`,
       );
-      attempt++;
+      if (attempt < maxAttempts - 1) {
+        await sleep((attempt + 1) * 100);
+      }
     }
   }
 
-  // 3. Fallback: Use Timestamp + Random Hex to guarantee uniqueness if Counter fails
-  // This prevents the system from crashing if MongoDB is momentarily glitchy
   const timestamp = Date.now().toString().slice(-6);
-  const randomSuffix = crypto.randomBytes(2).toString("hex").toUpperCase();
+  const randomSuffix = crypto.randomBytes(4).toString("hex").toUpperCase();
   logger.error("🚨 ID Generation Failed 3 times. Using Fallback ID.");
   return `ASC/${targetYear}/FALLBACK-${timestamp}${randomSuffix}`;
 }

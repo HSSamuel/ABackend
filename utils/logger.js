@@ -8,9 +8,14 @@ if (!fs.existsSync(logDir)) {
   fs.mkdirSync(logDir, { recursive: true });
 }
 
+const uppercaseLevel = winston.format((info) => {
+  info.level = info.level.toUpperCase();
+  return info;
+});
+
 const logFormat = winston.format.printf(
   ({ level, message, timestamp, stack }) => {
-    return `${timestamp} [${level.toUpperCase()}]: ${stack || message}`;
+    return `${timestamp} [${level}]: ${stack || message}`;
   },
 );
 
@@ -57,8 +62,8 @@ const logger = winston.createLogger({
     }),
     new winston.transports.Console({
       format: winston.format.combine(
+        uppercaseLevel(),
         winston.format.colorize(),
-        winston.format.simple(),
         logFormat,
       ),
     }),

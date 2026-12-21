@@ -15,7 +15,6 @@ const callLogSchema = new mongoose.Schema(
     channelName: {
       type: String,
       required: true,
-      index: true,
     },
     callType: {
       type: String,
@@ -29,7 +28,7 @@ const callLogSchema = new mongoose.Schema(
     },
     startTime: { type: Date, default: Date.now },
     endTime: { type: Date },
-    duration: { type: Number, default: 0 },
+    duration: { type: Number, default: 0, min: 0 },
 
     callerName: { type: String },
     callerPic: { type: String },
@@ -44,5 +43,6 @@ const callLogSchema = new mongoose.Schema(
 
 callLogSchema.index({ caller: 1, createdAt: -1 });
 callLogSchema.index({ receiver: 1, createdAt: -1 });
+callLogSchema.index({ channelName: 1, createdAt: -1 });
 
 module.exports = mongoose.model("CallLog", callLogSchema);

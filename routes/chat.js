@@ -13,6 +13,9 @@ const cloudinary = cloudinaryConfig.cloudinary;
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const { sendPersonalNotification } = require("../utils/notificationHandler");
+const AppError = require("../utils/AppError");
+
+const SAFE_IMAGE_FORMATS = new Set(["jpg", "jpeg", "png", "webp", "gif"]);
 
 // ---------------------------------------------------------
 // 🛠️ SETUP FILE UPLOAD
@@ -20,15 +23,10 @@ const { sendPersonalNotification } = require("../utils/notificationHandler");
 const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: async (req, file) => {
-    let resourceType = "raw";
-    if (file.mimetype.startsWith("image/")) resourceType = "image";
-    if (
-      file.originalname.match(
-        /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|txt|csv)$/i,
-      )
-    ) {
-      resourceType = "raw";
-    }
+    const isImage =
+      file.mimetype.startsWith("image/") &&
+      /\.(jpg|jpeg|png|webp|gif)$/i.test(file.originalname);
+    const resourceType = isImage ? "image" : "raw";
 
     const hasExtension = file.originalname.includes(".");
     const nameWithoutExt = file.originalname
@@ -43,11 +41,17 @@ const storage = new CloudinaryStorage({
       publicId += `.${extension}`;
     }
 
+    const rawSubType = (file.mimetype.split("/")[1] || "").toLowerCase();
+    const safeFormat =
+      resourceType === "image" && SAFE_IMAGE_FORMATS.has(rawSubType)
+        ? rawSubType
+        : undefined;
+
     return {
       folder: "ascon_chat_files",
       resource_type: resourceType,
       public_id: publicId,
-      format: resourceType === "raw" ? undefined : file.mimetype.split("/")[1],
+      format: safeFormat,
     };
   },
 });
@@ -59,25 +63,34 @@ const upload = multer({
   storage: storage,
   limits: { fileSize: 15 * 1024 * 1024 }, // 15 MB max
   fileFilter: (req, file, cb) => {
-    const allowedMime =
-      file.mimetype.startsWith("image/") ||
-      file.mimetype.startsWith("audio/") ||
-      file.mimetype === "application/octet-stream" ||
-      ALLOWED_CHAT_EXTENSIONS.test(file.originalname);
-
+    const hasAllowedExt = ALLOWED_CHAT_EXTENSIONS.test(file.originalname || "");
     const blockedUnsafe =
-      /\.(html|htm|svg|js|mjs|cjs|exe|bat|cmd|sh|php|apk)$/i.test(
-        file.originalname,
+      /\.(html|htm|svg|xml|xhtml|js|mjs|cjs|exe|bat|cmd|sh|ps1|vbs|jar|php|apk)$/i.test(
+        file.originalname || "",
       ) ||
       file.mimetype === "image/svg+xml" ||
-      file.mimetype === "text/html";
+      file.mimetype === "text/html" ||
+      file.mimetype === "application/javascript";
 
-    if (blockedUnsafe || !allowedMime) {
-      return cb(new Error("Unsupported or unsafe file type."));
+    if (blockedUnsafe || !hasAllowedExt) {
+      return cb(new AppError("Unsupported or unsafe file type.", 400));
     }
     cb(null, true);
   },
 });
+
+const cleanupChatUpload = async (file) => {
+  if (!file || !file.filename) return;
+  const resourceType =
+    file.mimetype && file.mimetype.startsWith("image/") ? "image" : "raw";
+  try {
+    await cloudinary.uploader.destroy(file.filename, {
+      resource_type: resourceType,
+    });
+  } catch (err) {
+    console.error("Failed to cleanup chat upload:", err.message);
+  }
+};
 
 const isParticipant = (conversation, userId) =>
   Boolean(
@@ -253,6 +266,9 @@ router.post("/start", verify, async (req, res) => {
   try {
     let chat;
     if (groupId) {
+      if (!mongoose.Types.ObjectId.isValid(groupId)) {
+        return res.status(400).json({ message: "Invalid groupId" });
+      }
       chat = await Conversation.findOne({ groupId: groupId });
       if (!chat) {
         const group = await Group.findById(groupId);
@@ -279,7 +295,7 @@ router.post("/start", verify, async (req, res) => {
           const group = await Group.findById(groupId).select("members");
           if (
             group &&
-            group.members.some((m) => m.toString() === req.user._id)
+            group.members.some((m) => m.toString() === req.user._id.toString())
           ) {
             chat.participants.push(req.user._id);
             await chat.save();
@@ -291,6 +307,9 @@ router.post("/start", verify, async (req, res) => {
         }
       }
     } else {
+      if (!mongoose.Types.ObjectId.isValid(receiverId)) {
+        return res.status(400).json({ message: "Invalid receiverId" });
+      }
       chat = await Conversation.findOne({
         isGroup: false,
         participants: { $all: [req.user._id, receiverId], $size: 2 },
@@ -314,12 +333,19 @@ router.post("/start", verify, async (req, res) => {
 // ---------------------------------------------------------
 router.post("/delete-multiple", verify, async (req, res) => {
   try {
-    const { messageIds, deleteForEveryone } = req.body;
+    const { messageIds, deleteForEveryone } = req.body || {};
     if (!Array.isArray(messageIds) || messageIds.length === 0) {
       return res.status(400).json({ message: "messageIds array is required." });
     }
 
-    const firstMsg = await Message.findById(messageIds[0]);
+    const validIds = messageIds.filter(
+      (id) => typeof id === "string" && mongoose.Types.ObjectId.isValid(id),
+    );
+    if (validIds.length === 0) {
+      return res.status(400).json({ message: "No valid messageIds provided." });
+    }
+
+    const firstMsg = await Message.findById(validIds[0]);
     if (!firstMsg)
       return res.status(404).json({ message: "Message not found" });
 
@@ -342,12 +368,22 @@ router.post("/delete-multiple", verify, async (req, res) => {
 
     if (deleteForEveryone) {
       const query = {
-        _id: { $in: messageIds },
+        _id: { $in: validIds },
         conversationId: firstMsg.conversationId,
       };
       if (!isAdmin) query.sender = req.user._id;
 
-      await Message.deleteMany(query);
+      // Resolve exact IDs authorized for deletion before broadcasting
+      const deletableDocs = await Message.find(query).select("_id").lean();
+      const deletedIds = deletableDocs.map((d) => d._id.toString());
+
+      if (deletedIds.length === 0) {
+        return res
+          .status(403)
+          .json({ message: "No messages authorized for global deletion." });
+      }
+
+      await Message.deleteMany({ _id: { $in: deletedIds } });
 
       const latestMsg = await Message.findOne({
         conversationId: firstMsg.conversationId,
@@ -361,6 +397,7 @@ router.post("/delete-multiple", verify, async (req, res) => {
         if (latestMsg.type === "image") newPreview = "📷 Image";
         else if (latestMsg.type === "audio") newPreview = "🎤 Voice Note";
         else if (latestMsg.type === "file") newPreview = "📎 Document";
+        else if (latestMsg.type === "poll") newPreview = "📊 Poll";
         else newPreview = latestMsg.text;
 
         newSender = latestMsg.sender;
@@ -376,14 +413,14 @@ router.post("/delete-multiple", verify, async (req, res) => {
       _emitDeleteEvent(
         req,
         firstMsg.conversationId,
-        messageIds,
+        deletedIds,
         true,
         conversation,
       );
     } else {
       await Message.updateMany(
         {
-          _id: { $in: messageIds },
+          _id: { $in: validIds },
           conversationId: firstMsg.conversationId,
         },
         { $addToSet: { deletedFor: req.user._id } },
@@ -391,7 +428,7 @@ router.post("/delete-multiple", verify, async (req, res) => {
       _emitDeleteEvent(
         req,
         firstMsg.conversationId,
-        messageIds,
+        validIds,
         false,
         conversation,
       );
@@ -441,6 +478,10 @@ async function _emitDeleteEvent(
 // ---------------------------------------------------------
 router.get("/:conversationId", verify, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.conversationId)) {
+      return res.status(400).json({ message: "Invalid conversation ID." });
+    }
+
     const conversation = await Conversation.findOne({
       _id: req.params.conversationId,
       participants: req.user._id,
@@ -456,7 +497,15 @@ router.get("/:conversationId", verify, async (req, res) => {
       conversationId: req.params.conversationId,
       deletedFor: { $ne: req.user._id },
     };
-    if (beforeId) query._id = { $lt: beforeId };
+    if (beforeId) {
+      if (
+        typeof beforeId !== "string" ||
+        !mongoose.Types.ObjectId.isValid(beforeId)
+      ) {
+        return res.status(400).json({ message: "Invalid beforeId." });
+      }
+      query._id = { $lt: beforeId };
+    }
 
     const messages = await Message.find(query)
       .populate("replyTo", "text sender type fileUrl")
@@ -467,8 +516,8 @@ router.get("/:conversationId", verify, async (req, res) => {
 
     const userIds = new Set();
     messages.forEach((m) => {
-      userIds.add(m.sender.toString());
-      if (m.replyTo && m.replyTo.sender)
+      if (m.sender) userIds.add(m.sender.toString());
+      if (m.replyTo?.sender?._id)
         userIds.add(m.replyTo.sender._id.toString());
     });
 
@@ -479,13 +528,15 @@ router.get("/:conversationId", verify, async (req, res) => {
     profiles.forEach((p) => (profileMap[p.userId.toString()] = p));
 
     const enrichedMessages = messages.map((msg) => {
-      const senderProfile = profileMap[msg.sender.toString()];
+      const senderProfile = msg.sender
+        ? profileMap[msg.sender.toString()]
+        : null;
       const senderName = senderProfile
         ? senderProfile.fullName
         : "Unknown User";
       const senderPic = senderProfile ? senderProfile.profilePicture : "";
 
-      if (msg.replyTo && msg.replyTo.sender) {
+      if (msg.replyTo?.sender?._id) {
         const replyProfile = profileMap[msg.replyTo.sender._id.toString()];
         msg.replyTo.sender.fullName = replyProfile
           ? replyProfile.fullName
@@ -518,12 +569,28 @@ router.post(
   async (req, res) => {
     try {
       const { text, type, replyToId, pollId, conversationId, recipientId } =
-        req.body;
+        req.body || {};
+      const cleanText = typeof text === "string" ? text.trim() : "";
+
       let fileUrl = "",
         fileName = "";
       if (req.file) {
         fileUrl = req.file.path;
         fileName = req.file.originalname;
+      }
+
+      if (!cleanText && !fileUrl && !pollId) {
+        await cleanupChatUpload(req.file);
+        return res
+          .status(400)
+          .json({ message: "Message content or attachment is required." });
+      }
+
+      if (cleanText.length > 5000) {
+        await cleanupChatUpload(req.file);
+        return res
+          .status(400)
+          .json({ message: "Message cannot exceed 5000 characters." });
       }
 
       let activeConvId = conversationId;
@@ -534,10 +601,24 @@ router.post(
         activeConvId === "null" ||
         activeConvId === "undefined"
       ) {
-        if (!recipientId)
+        if (!recipientId || !mongoose.Types.ObjectId.isValid(recipientId)) {
+          await cleanupChatUpload(req.file);
           return res
             .status(400)
-            .json({ message: "Recipient ID required to start new chat" });
+            .json({ message: "Valid recipient ID required to start new chat" });
+        }
+        if (recipientId.toString() === req.user._id.toString()) {
+          await cleanupChatUpload(req.file);
+          return res
+            .status(400)
+            .json({ message: "Cannot start a chat with yourself." });
+        }
+
+        const recipientExists = await UserAuth.exists({ _id: recipientId });
+        if (!recipientExists) {
+          await cleanupChatUpload(req.file);
+          return res.status(404).json({ message: "Recipient not found." });
+        }
 
         conversation = await Conversation.findOne({
           isGroup: false,
@@ -548,16 +629,22 @@ router.post(
           conversation = new Conversation({
             participants: [req.user._id, recipientId],
             lastMessage:
-              text || (type === "image" ? "Sent an image" : "Sent a file"),
+              cleanText || (type === "image" ? "Sent an image" : "Sent a file"),
             updatedAt: Date.now(),
           });
           await conversation.save();
         }
         activeConvId = conversation._id;
       } else {
+        if (!mongoose.Types.ObjectId.isValid(activeConvId)) {
+          await cleanupChatUpload(req.file);
+          return res.status(400).json({ message: "Invalid conversationId" });
+        }
         conversation = await Conversation.findById(activeConvId);
-        if (!conversation)
+        if (!conversation) {
+          await cleanupChatUpload(req.file);
           return res.status(404).json({ message: "Conversation not found" });
+        }
       }
 
       if (conversation.isGroup && conversation.groupId) {
@@ -566,6 +653,7 @@ router.post(
           !group ||
           !group.members.some((m) => m.toString() === req.user._id.toString())
         ) {
+          await cleanupChatUpload(req.file);
           return res.status(403).json({
             message: "You are no longer a participant of this group.",
           });
@@ -579,26 +667,52 @@ router.post(
           await conversation.save();
         }
       } else if (!isParticipant(conversation, req.user._id)) {
+        await cleanupChatUpload(req.file);
         return res
           .status(403)
           .json({ message: "You are not a participant in this conversation." });
       }
 
+      // Prevent cross-conversation replyToId IDOR
+      let safeReplyTo = null;
+      if (replyToId && replyToId !== "null" && replyToId !== "undefined") {
+        if (!mongoose.Types.ObjectId.isValid(replyToId)) {
+          await cleanupChatUpload(req.file);
+          return res.status(400).json({ message: "Invalid replyToId" });
+        }
+        const belongsToConv = await Message.exists({
+          _id: replyToId,
+          conversationId: activeConvId.toString(),
+        });
+        if (!belongsToConv) {
+          await cleanupChatUpload(req.file);
+          return res.status(403).json({
+            message: "Cannot reply to a message outside this conversation.",
+          });
+        }
+        safeReplyTo = replyToId;
+      }
+
+      const safePollId =
+        pollId && mongoose.Types.ObjectId.isValid(pollId) ? pollId : null;
+
       const newMessage = new Message({
-        conversationId: activeConvId,
+        conversationId: activeConvId.toString(),
         sender: req.user._id,
-        text: text || "",
+        text: cleanText,
         type: type || "text",
         fileUrl: fileUrl,
         fileName: fileName,
-        replyTo: replyToId || null,
-        pollId: pollId || null,
+        replyTo: safeReplyTo,
+        pollId: safePollId,
         isRead: false,
       });
 
       const savedMessage = await newMessage.save();
 
-      const senderProfile = await UserProfile.findOne({ userId: req.user._id });
+      const senderProfile = await UserProfile.findOne({
+        userId: req.user._id,
+      }).lean();
       const senderName = senderProfile
         ? senderProfile.fullName
         : "Unknown User";
@@ -611,7 +725,7 @@ router.post(
         profilePicture: senderPic,
       };
 
-      let lastMessagePreview = text;
+      let lastMessagePreview = cleanText;
       if (type === "image") lastMessagePreview = "📷 Sent an image";
       if (type === "audio") lastMessagePreview = "🎤 Sent a voice note";
       if (type === "file") lastMessagePreview = "📎 Sent a document";
@@ -624,17 +738,22 @@ router.post(
         deletedFor: [],
       });
 
-      if (conversation.isGroup && conversation.groupId) {
-        req.io.to(conversation.groupId.toString()).emit("new_message", {
-          message: messageObj,
-          conversationId: conversation._id,
-        });
+      const recipientIds = conversation.participants
+        .map((id) => id.toString())
+        .filter((id) => id !== req.user._id.toString());
 
-        conversation.participants.forEach(async (participantId) => {
-          if (participantId.toString() === req.user._id) return;
-          try {
-            await sendPersonalNotification(
-              participantId.toString(),
+      if (conversation.isGroup && conversation.groupId) {
+        if (req.io) {
+          req.io.to(conversation.groupId.toString()).emit("new_message", {
+            message: messageObj,
+            conversationId: conversation._id,
+          });
+        }
+
+        Promise.allSettled(
+          recipientIds.map((pid) =>
+            sendPersonalNotification(
+              pid,
               conversation.groupName || "Group Chat",
               `${senderName}: ${lastMessagePreview}`,
               {
@@ -643,42 +762,42 @@ router.post(
                 senderId: req.user._id.toString(),
                 isGroup: "true",
                 groupId: conversation.groupId.toString(),
-                groupName: conversation.groupName,
+                groupName: conversation.groupName || "Group Chat",
                 senderName: senderName,
                 profilePicture: senderPic,
-                messageId: savedMessage._id.toString(), // ✅ ADDED
+                messageId: savedMessage._id.toString(),
               },
-            );
-          } catch (e) {}
-        });
+            ),
+          ),
+        ).catch(() => {});
       } else {
-        conversation.participants.forEach(async (participantId) => {
-          if (participantId.toString() === req.user._id) return;
-          req.io.to(participantId.toString()).emit("new_message", {
-            message: messageObj,
-            conversationId: conversation._id,
+        if (req.io) {
+          recipientIds.forEach((pid) => {
+            req.io.to(pid).emit("new_message", {
+              message: messageObj,
+              conversationId: conversation._id,
+            });
           });
-          try {
-            await sendPersonalNotification(
-              participantId.toString(),
-              senderName,
-              lastMessagePreview,
-              {
-                type: "chat_message",
-                conversationId: conversation._id.toString(),
-                senderId: req.user._id.toString(),
-                isGroup: "false",
-                senderName: senderName,
-                profilePicture: senderPic,
-                messageId: savedMessage._id.toString(), // ✅ ADDED
-              },
-            );
-          } catch (e) {}
-        });
+        }
+
+        Promise.allSettled(
+          recipientIds.map((pid) =>
+            sendPersonalNotification(pid, senderName, lastMessagePreview, {
+              type: "chat_message",
+              conversationId: conversation._id.toString(),
+              senderId: req.user._id.toString(),
+              isGroup: "false",
+              senderName: senderName,
+              profilePicture: senderPic,
+              messageId: savedMessage._id.toString(),
+            }),
+          ),
+        ).catch(() => {});
       }
 
       res.status(200).json({ ...messageObj, newConversationId: activeConvId });
     } catch (err) {
+      await cleanupChatUpload(req.file);
       console.error("Send Message Error:", err);
       res.status(500).json({ message: err.message });
     }
@@ -690,11 +809,21 @@ router.post(
 // ---------------------------------------------------------
 router.post("/reply", verify, async (req, res) => {
   try {
-    const { conversationId, receiverId, message } = req.body;
+    const { conversationId, message } = req.body || {};
     const senderId = req.user._id;
+    const cleanMessage = typeof message === "string" ? message.trim() : "";
 
-    if (!conversationId || !message) {
-      return res.status(400).json({ message: "Missing required fields" });
+    if (
+      !conversationId ||
+      !mongoose.Types.ObjectId.isValid(conversationId) ||
+      !cleanMessage
+    ) {
+      return res.status(400).json({ message: "Missing or invalid fields" });
+    }
+    if (cleanMessage.length > 5000) {
+      return res
+        .status(400)
+        .json({ message: "Message cannot exceed 5000 characters." });
     }
 
     const conversation = await Conversation.findById(conversationId);
@@ -722,17 +851,16 @@ router.post("/reply", verify, async (req, res) => {
     }
 
     const newMessage = new Message({
-      conversationId,
+      conversationId: conversationId.toString(),
       sender: senderId,
-      text: message,
+      text: cleanMessage,
       type: "text",
       isRead: false,
     });
 
     const savedMessage = await newMessage.save();
 
-    // Profile Enrichment
-    const senderProfile = await UserProfile.findOne({ userId: senderId });
+    const senderProfile = await UserProfile.findOne({ userId: senderId }).lean();
     const senderName = senderProfile ? senderProfile.fullName : "Unknown User";
     const senderPic = senderProfile ? senderProfile.profilePicture : "";
 
@@ -743,65 +871,68 @@ router.post("/reply", verify, async (req, res) => {
       profilePicture: senderPic,
     };
 
-    // Update Conversation
     await Conversation.findByIdAndUpdate(conversationId, {
-      lastMessage: message,
+      lastMessage: cleanMessage,
       lastMessageSender: senderId,
       lastMessageAt: Date.now(),
+      deletedFor: [],
     });
 
-    // Socket Emission and Notification
-    if (conversation.isGroup && conversation.groupId) {
-      req.io.to(conversation.groupId.toString()).emit("new_message", {
-        message: messageObj,
-        conversationId: conversation._id,
-      });
+    const recipientIds = conversation.participants
+      .map((id) => id.toString())
+      .filter((id) => id !== senderId.toString());
 
-      conversation.participants.forEach(async (participantId) => {
-        if (participantId.toString() === senderId.toString()) return;
-        try {
-          await sendPersonalNotification(
-            participantId.toString(),
+    if (conversation.isGroup && conversation.groupId) {
+      if (req.io) {
+        req.io.to(conversation.groupId.toString()).emit("new_message", {
+          message: messageObj,
+          conversationId: conversation._id,
+        });
+      }
+
+      Promise.allSettled(
+        recipientIds.map((pid) =>
+          sendPersonalNotification(
+            pid,
             conversation.groupName || "Group Chat",
-            `${senderName}: ${message}`,
+            `${senderName}: ${cleanMessage}`,
             {
               type: "chat_message",
               conversationId: conversation._id.toString(),
               senderId: senderId.toString(),
               isGroup: "true",
               groupId: conversation.groupId.toString(),
-              groupName: conversation.groupName,
+              groupName: conversation.groupName || "Group Chat",
               senderName: senderName,
               profilePicture: senderPic,
-              messageId: savedMessage._id.toString(), // ✅ ADDED
+              messageId: savedMessage._id.toString(),
             },
-          );
-        } catch (e) {}
-      });
+          ),
+        ),
+      ).catch(() => {});
     } else {
-      conversation.participants.forEach(async (participantId) => {
-        if (participantId.toString() === senderId.toString()) return;
-        req.io.to(participantId.toString()).emit("new_message", {
-          message: messageObj,
-          conversationId: conversation._id,
+      if (req.io) {
+        recipientIds.forEach((pid) => {
+          req.io.to(pid).emit("new_message", {
+            message: messageObj,
+            conversationId: conversation._id,
+          });
         });
-        try {
-          await sendPersonalNotification(
-            participantId.toString(),
-            senderName,
-            message,
-            {
-              type: "chat_message",
-              conversationId: conversation._id.toString(),
-              senderId: senderId.toString(),
-              isGroup: "false",
-              senderName: senderName,
-              profilePicture: senderPic,
-              messageId: savedMessage._id.toString(), // ✅ ADDED
-            },
-          );
-        } catch (e) {}
-      });
+      }
+
+      Promise.allSettled(
+        recipientIds.map((pid) =>
+          sendPersonalNotification(pid, senderName, cleanMessage, {
+            type: "chat_message",
+            conversationId: conversation._id.toString(),
+            senderId: senderId.toString(),
+            isGroup: "false",
+            senderName: senderName,
+            profilePicture: senderPic,
+            messageId: savedMessage._id.toString(),
+          }),
+        ),
+      ).catch(() => {});
     }
 
     res.status(200).json({ success: true, message: messageObj });
