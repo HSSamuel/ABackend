@@ -100,7 +100,7 @@ router.get("/group/:groupId", verifyToken, async (req, res) => {
 // ==========================================
 router.post("/", verifyToken, async (req, res) => {
   try {
-    const { question, options, expiresAt, groupId } = req.body;
+    const { question, options, expiresAt, groupId } = req.body || {};
 
     if (!question || typeof question !== "string" || !question.trim()) {
       return res.status(400).json({ message: "Poll question is required." });
@@ -192,12 +192,29 @@ router.post("/", verifyToken, async (req, res) => {
     });
     await poll.save();
 
-    if (groupId) {
-      const conversation = await Conversation.findOne({ groupId: groupId });
+    if (groupId && targetGroup) {
+      let conversation = await Conversation.findOne({ groupId: groupId });
+      if (!conversation) {
+        try {
+          conversation = new Conversation({
+            isGroup: true,
+            groupId: groupId,
+            groupName: targetGroup.name,
+            participants: targetGroup.members || [req.user._id],
+          });
+          await conversation.save();
+        } catch (convErr) {
+          if (convErr.code === 11000) {
+            conversation = await Conversation.findOne({ groupId: groupId });
+          } else {
+            throw convErr;
+          }
+        }
+      }
 
       if (conversation) {
         const pollMsg = new Message({
-          conversationId: conversation._id,
+          conversationId: conversation._id.toString(),
           sender: req.user._id,
           text: poll.question,
           type: "poll",
@@ -209,7 +226,9 @@ router.post("/", verifyToken, async (req, res) => {
 
         const senderProfile = await UserProfile.findOne({
           userId: req.user._id,
-        }).select("fullName profilePicture");
+        })
+          .select("fullName profilePicture")
+          .lean();
         const pollMsgObj = pollMsg.toObject();
         pollMsgObj.sender = {
           _id: req.user._id,
@@ -221,12 +240,16 @@ router.post("/", verifyToken, async (req, res) => {
           lastMessage: "New Poll: " + poll.question,
           lastMessageSender: req.user._id,
           lastMessageAt: Date.now(),
+          deletedFor: [],
         });
 
         if (req.io) {
           req.io.to(groupId.toString()).emit("new_message", {
             message: pollMsgObj,
             conversationId: conversation._id,
+            isGroup: true,
+            groupId: groupId.toString(),
+            groupName: targetGroup.name,
           });
         }
       }
@@ -268,7 +291,8 @@ router.post("/", verifyToken, async (req, res) => {
     res.status(201).json({ success: true, data: poll });
   } catch (err) {
     console.error("Poll Create Error:", err);
-    res.status(400).json({ message: err.message });
+    const status = err.name === "ValidationError" ? 400 : 500;
+    res.status(status).json({ message: err.message });
   }
 });
 
@@ -386,10 +410,51 @@ router.delete("/:id", verifyToken, async (req, res) => {
         .json({ message: "Unauthorized to delete this poll." });
     }
 
+    const pollMsgs = await Message.find({ pollId: req.params.id })
+      .select("_id conversationId")
+      .lean();
+    const deletedMsgIds = pollMsgs.map((m) => m._id.toString());
+
     await Promise.all([
       Poll.findByIdAndDelete(req.params.id),
       Message.deleteMany({ pollId: req.params.id }),
     ]);
+
+    if (poll.group) {
+      const conv = await Conversation.findOne({ groupId: poll.group }).lean();
+      if (conv) {
+        const latestMsg = await Message.findOne({
+          conversationId: conv._id.toString(),
+        }).sort({ _id: -1 });
+
+        let newPreview = "";
+        let newSender = null;
+        let newTime = conv.createdAt;
+        if (latestMsg) {
+          if (latestMsg.type === "image") newPreview = "📷 Image";
+          else if (latestMsg.type === "audio") newPreview = "🎤 Voice Note";
+          else if (latestMsg.type === "file") newPreview = "📎 Document";
+          else if (latestMsg.type === "poll") newPreview = "📊 Poll";
+          else newPreview = latestMsg.text;
+          newSender = latestMsg.sender;
+          newTime = latestMsg.createdAt;
+        }
+
+        await Conversation.findByIdAndUpdate(conv._id, {
+          lastMessage: newPreview,
+          lastMessageSender: newSender,
+          lastMessageAt: newTime,
+        });
+
+        if (req.io && deletedMsgIds.length > 0) {
+          req.io.to(poll.group.toString()).emit("messages_deleted_bulk", {
+            conversationId: conv._id.toString(),
+            messageIds: deletedMsgIds,
+            isHardDelete: true,
+          });
+        }
+      }
+    }
 
     if (req.io) {
       if (poll.group) {
@@ -441,25 +506,39 @@ router.put("/:id", verifyToken, async (req, res) => {
         .json({ message: "Unauthorized to edit this poll." });
     }
 
-    if (poll.votedUsers && poll.votedUsers.length > 0) {
+    const updatedPoll = await Poll.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        $or: [
+          { votedUsers: { $exists: false } },
+          { votedUsers: { $size: 0 } },
+        ],
+      },
+      { $set: { question: cleanQuestion } },
+      { new: true },
+    );
+
+    if (!updatedPoll) {
       return res.status(400).json({
         message: "Cannot edit poll question after votes have been cast.",
       });
     }
 
-    poll.question = cleanQuestion;
-    await poll.save();
+    await Message.updateMany(
+      { pollId: updatedPoll._id },
+      { $set: { text: cleanQuestion, isEdited: true } },
+    );
 
-    const safeBroadcastPoll = sanitizePollForUser(poll, null);
+    const safeBroadcastPoll = sanitizePollForUser(updatedPoll, null);
     if (req.io) {
-      if (poll.group) {
-        req.io.to(poll.group.toString()).emit("poll_updated", {
-          pollId: poll._id,
+      if (updatedPoll.group) {
+        req.io.to(updatedPoll.group.toString()).emit("poll_updated", {
+          pollId: updatedPoll._id,
           updatedPoll: safeBroadcastPoll,
         });
       } else {
         req.io.emit("poll_updated", {
-          pollId: poll._id,
+          pollId: updatedPoll._id,
           updatedPoll: safeBroadcastPoll,
         });
       }
@@ -468,7 +547,7 @@ router.put("/:id", verifyToken, async (req, res) => {
     res.json({
       success: true,
       message: "Poll updated",
-      data: sanitizePollForUser(poll, req.user._id),
+      data: sanitizePollForUser(updatedPoll, req.user._id),
     });
   } catch (err) {
     res.status(500).json({ message: err.message });

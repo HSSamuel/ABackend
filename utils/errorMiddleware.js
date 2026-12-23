@@ -8,12 +8,20 @@ const errorHandler = (err, req, res, next) => {
     return next(err);
   }
 
-  let statusCode = err.statusCode || 500;
+  let statusCode = err.statusCode || err.status || 500;
   let message = err.message || "Something went wrong.";
   let isOperational = Boolean(err.isOperational);
 
-  // Normalize common Mongoose, Multer, and JWT errors into safe 4xx responses
-  if (err.name === "CastError") {
+  // Normalize Express body-parser, Mongoose, Multer, and JWT errors into safe 4xx responses
+  if (err.type === "entity.parse.failed") {
+    statusCode = 400;
+    message = "Invalid JSON payload.";
+    isOperational = true;
+  } else if (err.type === "entity.too.large") {
+    statusCode = 413;
+    message = "Request payload is too large.";
+    isOperational = true;
+  } else if (err.name === "CastError") {
     statusCode = 400;
     message = `Invalid ${err.path || "identifier"}.`;
     isOperational = true;

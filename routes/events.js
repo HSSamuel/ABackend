@@ -46,15 +46,36 @@ const cleanupEventUploads = async (files) => {
   );
 };
 
+const cleanupEventImageUrls = async (eventDoc) => {
+  if (!eventDoc) return;
+  const urls = new Set([
+    ...(Array.isArray(eventDoc.images) ? eventDoc.images : []),
+    ...(eventDoc.image ? [eventDoc.image] : []),
+  ]);
+  const publicIds = [];
+  for (const url of urls) {
+    if (typeof url !== "string") continue;
+    const match = url.match(
+      /\/((?:ascon_events|ascon_content)\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+    );
+    if (match) publicIds.push(decodeURIComponent(match[1]));
+  }
+  if (publicIds.length > 0) {
+    await Promise.allSettled(
+      publicIds.map((pid) => cloudinary.uploader.destroy(pid)),
+    );
+  }
+};
+
 // ==========================================
 // 🛡️ VALIDATION SCHEMA
 // ==========================================
 const eventSchema = Joi.object({
-  title: Joi.string().min(5).required(),
-  description: Joi.string().min(10).required(),
+  title: Joi.string().trim().min(5).max(200).required(),
+  description: Joi.string().trim().min(10).max(5000).required(),
   date: Joi.date().optional(),
-  time: Joi.string().optional().allow(""),
-  location: Joi.string().optional().allow(""),
+  time: Joi.string().trim().max(100).optional().allow(""),
+  location: Joi.string().trim().max(250).optional().allow(""),
   type: Joi.string()
     .valid(
       "News",
@@ -69,7 +90,12 @@ const eventSchema = Joi.object({
       "Induction",
     )
     .default("News"),
-  image: Joi.string().optional().allow(""),
+  image: Joi.string()
+    .trim()
+    .uri({ scheme: ["http", "https"] })
+    .max(1000)
+    .optional()
+    .allow(""),
 });
 
 // @route   GET /api/events
@@ -86,7 +112,7 @@ router.get("/", async (req, res) => {
     ]);
 
     res.json({
-      events,
+      events: events.map((e) => ({ ...e, id: e._id })),
       total,
       page,
       pages: Math.ceil(total / limit),
@@ -173,8 +199,8 @@ router.put(
         title: value.title,
         description: value.description,
         ...(value.date ? { date: new Date(value.date) } : {}),
-        time: value.time,
-        location: value.location,
+        ...(value.time !== undefined ? { time: value.time } : {}),
+        ...(value.location !== undefined ? { location: value.location } : {}),
         type: value.type,
       };
 
@@ -215,6 +241,7 @@ router.delete("/:id", verifyToken, verifyEditor, async (req, res) => {
     if (!removedEvent) {
       return res.status(404).json({ message: "Event not found" });
     }
+    cleanupEventImageUrls(removedEvent).catch(() => {});
     res.json({ message: "Event deleted successfully" });
   } catch (err) {
     res.status(500).json({ message: err.message });

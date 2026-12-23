@@ -31,6 +31,46 @@ const calculateProfileCompleteness = (profile) => {
   };
 };
 
+const parseSkillsInput = (raw) => {
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch (_) {
+        items = trimmed.split(",");
+      }
+    } else if (trimmed.length > 0) {
+      items = trimmed.split(",");
+    }
+  }
+
+  const seen = new Set();
+  const clean = [];
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const val = item.trim().slice(0, 50);
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      clean.push(val);
+      if (clean.length >= 20) break;
+    }
+  }
+  return clean;
+};
+
+const extractProfilePublicId = (url) => {
+  if (typeof url !== "string") return null;
+  const match = url.match(/\/(ascon_alumni_profiles\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/);
+  return match ? match[1] : null;
+};
+
 // =========================================================
 // 1. UPDATE PROFILE
 // =========================================================
@@ -62,39 +102,85 @@ router.put("/update", verifyToken, (req, res) => {
         return res.status(404).json({ message: "User profile not found" });
       }
 
+      const body = req.body || {};
       const hasYearField = Object.prototype.hasOwnProperty.call(
-        req.body,
+        body,
         "yearOfAttendance",
       );
       let newYear = currentProfile.yearOfAttendance;
       if (hasYearField) {
-        const rawYear = req.body.yearOfAttendance;
+        const rawYear = body.yearOfAttendance;
         if (!rawYear || rawYear === "null" || rawYear === "") {
           newYear = currentProfile.yearOfAttendance || null;
         } else {
           const parsed = Number(rawYear);
-          const currentYear = new Date().getFullYear();
-          if (isNaN(parsed) || parsed < 1973 || parsed > currentYear) {
+          const maxYear = new Date().getFullYear() + 1;
+          if (!Number.isInteger(parsed) || parsed < 1973 || parsed > maxYear) {
             await cleanupAvatar(req.file);
             return res.status(400).json({
-              message: `Year of attendance must be between 1973 and ${currentYear}.`,
+              message: `Year of attendance must be a whole number between 1973 and ${maxYear}.`,
             });
           }
           newYear = parsed;
         }
       }
 
-      let generatedAlumniId = currentProfile.alumniId;
-      let isFirstTimeSetup = false;
-
-      if (!generatedAlumniId && newYear) {
-        generatedAlumniId = await generateAlumniId(newYear);
-        isFirstTimeSetup = true;
+      // 1. Prepare Partial-Safe Update Payload (omit alumniId unless minted)
+      const profileUpdateData = {};
+      if (body.fullName !== undefined)
+        profileUpdateData.fullName = body.fullName;
+      if (body.bio !== undefined) profileUpdateData.bio = body.bio;
+      if (body.jobTitle !== undefined)
+        profileUpdateData.jobTitle = body.jobTitle;
+      if (body.organization !== undefined)
+        profileUpdateData.organization = body.organization;
+      if (hasYearField && newYear != null)
+        profileUpdateData.yearOfAttendance = newYear;
+      if (body.programmeTitle !== undefined)
+        profileUpdateData.programmeTitle = body.programmeTitle;
+      if (body.customProgramme !== undefined)
+        profileUpdateData.customProgramme = body.customProgramme;
+      if (Object.prototype.hasOwnProperty.call(body, "skills")) {
+        profileUpdateData.skills = parseSkillsInput(body.skills);
       }
 
-      // 3. GROUP, CONVERSATION & LIVE SOCKET ROOM SYNC (Year Change)
+      const previousAvatarUrl = currentProfile.profilePicture;
+      if (req.file) {
+        profileUpdateData.profilePicture = req.file.path;
+      }
+
+      // 2. Validate & persist profile FIRST before burning Alumni ID or mutating Groups
+      let updatedProfile = await UserProfile.findOneAndUpdate(
+        { userId: req.user._id },
+        { $set: profileUpdateData },
+        { new: true, runValidators: true },
+      );
+
+      // 3. Mint Alumni ID only AFTER profile validation succeeds
+      let isFirstTimeSetup = false;
+      if (!updatedProfile.alumniId && newYear) {
+        const generatedAlumniId = await generateAlumniId(newYear);
+        const withId = await UserProfile.findOneAndUpdate(
+          {
+            userId: req.user._id,
+            $or: [
+              { alumniId: { $exists: false } },
+              { alumniId: null },
+              { alumniId: "" },
+            ],
+          },
+          { $set: { alumniId: generatedAlumniId } },
+          { new: true },
+        );
+        if (withId) {
+          updatedProfile = withId;
+          isFirstTimeSetup = true;
+        }
+      }
+
+      // 4. GROUP, CONVERSATION & LIVE SOCKET ROOM SYNC (only after profile update succeeded)
       const oldYear = currentProfile.yearOfAttendance;
-      if (newYear && newYear != oldYear) {
+      if (newYear && Number(newYear) !== Number(oldYear)) {
         if (oldYear) {
           const oldGroupName = `Class of ${oldYear}`;
           const oldGroup = await Group.findOneAndUpdate(
@@ -137,37 +223,22 @@ router.put("/update", verifyToken, (req, res) => {
         }
       }
 
-      // 4. Prepare Partial-Safe Update Payload
-      const profileUpdateData = {
-        alumniId: generatedAlumniId,
-      };
-      if (req.body.fullName !== undefined)
-        profileUpdateData.fullName = req.body.fullName;
-      if (req.body.bio !== undefined) profileUpdateData.bio = req.body.bio;
-      if (req.body.jobTitle !== undefined)
-        profileUpdateData.jobTitle = req.body.jobTitle;
-      if (req.body.organization !== undefined)
-        profileUpdateData.organization = req.body.organization;
-      if (hasYearField) profileUpdateData.yearOfAttendance = newYear;
-      if (req.body.programmeTitle !== undefined)
-        profileUpdateData.programmeTitle = req.body.programmeTitle;
-      if (req.body.customProgramme !== undefined)
-        profileUpdateData.customProgramme = req.body.customProgramme;
-
-      if (req.file) {
-        profileUpdateData.profilePicture = req.file.path;
+      // Best-effort cleanup of replaced Cloudinary avatar
+      if (req.file && previousAvatarUrl && previousAvatarUrl !== req.file.path) {
+        const oldPublicId = extractProfilePublicId(previousAvatarUrl);
+        if (oldPublicId) {
+          upload.cloudinary.uploader.destroy(oldPublicId).catch(() => {});
+        }
       }
 
-      // 5. UPDATE PROFILE
-      const updatedProfile = await UserProfile.findOneAndUpdate(
-        { userId: req.user._id },
-        { $set: profileUpdateData },
-        { new: true, runValidators: true },
-      );
-
-      const currentSettings = await UserSettings.findOne({
-        userId: req.user._id,
-      });
+      const [auth, currentSettings] = await Promise.all([
+        UserAuth.findById(req.user._id)
+          .select(
+            "email isVerified isAdmin canEdit canCreatePolls isOnline lastSeen",
+          )
+          .lean(),
+        UserSettings.findOne({ userId: req.user._id }).lean(),
+      ]);
 
       if (isFirstTimeSetup) {
         notifyPeersOfNewUser(updatedProfile).catch((err) =>
@@ -175,8 +246,9 @@ router.put("/update", verifyToken, (req, res) => {
         );
       }
 
+      const completeness = calculateProfileCompleteness(updatedProfile);
       const profileObj = updatedProfile.toObject();
-      const settingsObj = currentSettings ? currentSettings.toObject() : {};
+      const settingsObj = currentSettings ? { ...currentSettings } : {};
       delete profileObj._id;
       delete settingsObj._id;
 
@@ -185,6 +257,19 @@ router.put("/update", verifyToken, (req, res) => {
         ...settingsObj,
         _id: req.user._id,
         userId: req.user._id,
+        ...(auth
+          ? {
+              email: auth.email,
+              isVerified: auth.isVerified,
+              isAdmin: auth.isAdmin,
+              canEdit: auth.canEdit,
+              canCreatePolls: auth.canCreatePolls,
+              isOnline: auth.isOnline,
+              lastSeen: auth.lastSeen,
+            }
+          : {}),
+        profileCompletionPercent: completeness.percent,
+        isProfileComplete: completeness.isComplete,
       });
     } catch (dbError) {
       await cleanupAvatar(req.file);

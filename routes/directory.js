@@ -22,12 +22,100 @@ const escapeRegex = (string) => {
 };
 
 // =========================================================
+// ⚡ HELPER: BATCHED MUTUAL CONNECTIONS (1 indexed query vs N correlated $lookups)
+// =========================================================
+const attachMutualConnections = async (
+  alumniList,
+  currentUserId,
+  currentYear,
+  currentProg,
+) => {
+  if (!Array.isArray(alumniList) || alumniList.length === 0) return alumniList;
+
+  const myOr = [];
+  if (currentYear > 0) myOr.push({ yearOfAttendance: currentYear });
+  if (currentProg) myOr.push({ programmeTitle: currentProg });
+  if (myOr.length === 0) {
+    return alumniList.map((a) => ({ ...a, mutualConnections: [] }));
+  }
+
+  const myPeers = await UserProfile.find({
+    userId: { $ne: currentUserId },
+    $or: myOr,
+  })
+    .select(
+      "userId fullName profilePicture jobTitle organization yearOfAttendance programmeTitle",
+    )
+    .limit(500)
+    .lean();
+
+  const peersByYear = new Map();
+  const peersByProg = new Map();
+
+  for (const peer of myPeers) {
+    const uidStr = peer.userId.toString();
+    const summary = {
+      _id: peer.userId,
+      userId: peer.userId,
+      fullName: peer.fullName,
+      profilePicture: peer.profilePicture,
+      jobTitle: peer.jobTitle,
+      organization: peer.organization,
+    };
+
+    if (peer.yearOfAttendance != null) {
+      if (!peersByYear.has(peer.yearOfAttendance)) {
+        peersByYear.set(peer.yearOfAttendance, []);
+      }
+      peersByYear.get(peer.yearOfAttendance).push({ uidStr, summary });
+    }
+    const pProg = (peer.programmeTitle || "").trim();
+    if (pProg) {
+      if (!peersByProg.has(pProg)) {
+        peersByProg.set(pProg, []);
+      }
+      peersByProg.get(pProg).push({ uidStr, summary });
+    }
+  }
+
+  return alumniList.map((alumnus) => {
+    const targetUidStr = (alumnus.userId || alumnus._id).toString();
+    const seen = new Set([targetUidStr]);
+    const mutuals = [];
+
+    const addFromList = (list) => {
+      if (!list) return;
+      for (const item of list) {
+        if (mutuals.length >= 5) break;
+        if (!seen.has(item.uidStr)) {
+          seen.add(item.uidStr);
+          mutuals.push(item.summary);
+        }
+      }
+    };
+
+    if (alumnus.yearOfAttendance != null) {
+      addFromList(peersByYear.get(alumnus.yearOfAttendance));
+    }
+    const targetProg = (alumnus.programmeTitle || "").trim();
+    if (mutuals.length < 5 && targetProg) {
+      addFromList(peersByProg.get(targetProg));
+    }
+
+    return { ...alumnus, mutualConnections: mutuals };
+  });
+};
+
+// =========================================================
 // 1. DIRECTORY SEARCH (PROTECTED)
 // =========================================================
 router.get("/", verifyToken, async (req, res) => {
   try {
     const { search, classmates } = req.query;
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const limit = Math.min(
+      100,
+      Math.max(1, parseInt(req.query.limit, 10) || 50),
+    );
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const skip = (page - 1) * limit;
 
@@ -63,7 +151,7 @@ router.get("/", verifyToken, async (req, res) => {
       }
     }
 
-    const alumniList = await UserProfile.aggregate([
+    const rawRows = await UserProfile.aggregate([
       { $match: { $and: andConditions } },
       {
         $lookup: {
@@ -83,74 +171,7 @@ router.get("/", verifyToken, async (req, res) => {
         },
       },
       { $skip: skip },
-      { $limit: limit },
-      {
-        $lookup: {
-          from: "userprofiles",
-          let: {
-            targetUserId: "$userId",
-            targetYear: "$yearOfAttendance",
-            targetProg: "$programmeTitle",
-          },
-          pipeline: [
-            {
-              $match: {
-                $expr: {
-                  $and: [
-                    { $ne: ["$userId", currentUserId] },
-                    { $ne: ["$userId", "$$targetUserId"] },
-                    {
-                      $or: [
-                        {
-                          $and: [
-                            { $gt: [currentYear, 0] },
-                            { $eq: ["$yearOfAttendance", currentYear] },
-                          ],
-                        },
-                        {
-                          $and: [
-                            { $ne: [currentProg, ""] },
-                            { $eq: ["$programmeTitle", currentProg] },
-                          ],
-                        },
-                      ],
-                    },
-                    {
-                      $or: [
-                        {
-                          $and: [
-                            { $ne: ["$$targetYear", null] },
-                            { $eq: ["$yearOfAttendance", "$$targetYear"] },
-                          ],
-                        },
-                        {
-                          $and: [
-                            { $ne: ["$$targetProg", null] },
-                            { $ne: ["$$targetProg", ""] },
-                            { $eq: ["$programmeTitle", "$$targetProg"] },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-            { $limit: 5 },
-            {
-              $project: {
-                _id: "$userId",
-                userId: 1,
-                fullName: 1,
-                profilePicture: 1,
-                jobTitle: 1,
-                organization: 1,
-              },
-            },
-          ],
-          as: "mutualConnections",
-        },
-      },
+      { $limit: limit + 1 },
       {
         $project: {
           _id: "$userId",
@@ -163,16 +184,25 @@ router.get("/", verifyToken, async (req, res) => {
           alumniId: 1,
           jobTitle: 1,
           organization: 1,
+          skills: 1,
           bio: 1,
           email: "$auth.email",
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
-          mutualConnections: 1,
         },
       },
     ]);
 
-    res.json({ success: true, data: alumniList });
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const alumniList = await attachMutualConnections(
+      pageRows,
+      currentUserId,
+      currentYear,
+      currentProg,
+    );
+
+    res.json({ success: true, data: alumniList, page, limit, hasMore });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -259,73 +289,6 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
       { $sort: { matchScore: -1, "auth.isOnline": -1 } },
       { $limit: 15 },
       {
-        $lookup: {
-          from: "userprofiles",
-          let: {
-            targetUserId: "$userId",
-            targetYear: "$yearOfAttendance",
-            targetProg: "$programmeTitle",
-          },
-          pipeline: [
-            {
-              $match: {
-                $expr: {
-                  $and: [
-                    { $ne: ["$userId", currentUserId] },
-                    { $ne: ["$userId", "$$targetUserId"] },
-                    {
-                      $or: [
-                        {
-                          $and: [
-                            { $gt: [currentYear, 0] },
-                            { $eq: ["$yearOfAttendance", currentYear] },
-                          ],
-                        },
-                        {
-                          $and: [
-                            { $ne: [currentProg, ""] },
-                            { $eq: ["$programmeTitle", currentProg] },
-                          ],
-                        },
-                      ],
-                    },
-                    {
-                      $or: [
-                        {
-                          $and: [
-                            { $ne: ["$$targetYear", null] },
-                            { $eq: ["$yearOfAttendance", "$$targetYear"] },
-                          ],
-                        },
-                        {
-                          $and: [
-                            { $ne: ["$$targetProg", null] },
-                            { $ne: ["$$targetProg", ""] },
-                            { $eq: ["$programmeTitle", "$$targetProg"] },
-                          ],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-            { $limit: 5 },
-            {
-              $project: {
-                _id: "$userId",
-                userId: 1,
-                fullName: 1,
-                profilePicture: 1,
-                jobTitle: 1,
-                organization: 1,
-              },
-            },
-          ],
-          as: "mutualConnections",
-        },
-      },
-      {
         $project: {
           _id: "$userId",
           userId: 1,
@@ -340,92 +303,34 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
           matchScore: 1,
-          mutualConnections: 1,
         },
       },
     ]);
 
-    res.json({ success: true, data: topMatches });
+    const enrichedMatches = await attachMutualConnections(
+      topMatches,
+      currentUserId,
+      currentYear,
+      currentProg,
+    );
+
+    res.json({ success: true, data: enrichedMatches });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
 
 // =========================================================
-// 3. ALUMNI NEAR ME (GEOLOCATION)
+// 3. ALUMNI NEAR ME (Location fields not collected in current schema)
 // =========================================================
 router.get("/near-me", verifyToken, async (req, res) => {
-  try {
-    const currentUserId = new mongoose.Types.ObjectId(req.user._id);
-    const { city } = req.query;
-
-    const currentProfile = await UserProfile.findOne({ userId: currentUserId });
-    const targetLocation =
-      city || currentProfile?.city || currentProfile?.state;
-
-    if (!targetLocation) {
-      return res.json({
-        success: true,
-        data: [],
-        message: "No location set in your profile.",
-      });
-    }
-
-    const safeLocation = escapeRegex(targetLocation);
-
-    const nearbyUsers = await UserProfile.aggregate([
-      {
-        $match: {
-          userId: { $ne: currentUserId },
-          $or: [
-            { city: { $regex: new RegExp(safeLocation, "i") } },
-            { state: { $regex: new RegExp(safeLocation, "i") } },
-          ],
-        },
-      },
-      {
-        $lookup: {
-          from: "userauths",
-          localField: "userId",
-          foreignField: "_id",
-          as: "auth",
-        },
-      },
-      { $unwind: "$auth" },
-      { $match: { "auth.isVerified": true } },
-      {
-        $lookup: {
-          from: "usersettings",
-          localField: "userId",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      { $unwind: "$settings" },
-      { $match: { "settings.isLocationVisible": true } },
-      { $limit: 30 },
-      {
-        $project: {
-          _id: "$userId",
-          fullName: 1,
-          jobTitle: 1,
-          organization: 1,
-          profilePicture: 1,
-          city: 1,
-          state: 1,
-          phoneNumber: 1,
-          email: "$auth.email",
-          isOnline: "$auth.isOnline",
-          lastSeen: "$auth.lastSeen",
-          isOpenToMentorship: "$settings.isOpenToMentorship",
-        },
-      },
-    ]);
-
-    res.json({ success: true, data: nearbyUsers, location: targetLocation });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
+  const rawCity = typeof req.query.city === "string" ? req.query.city.trim() : "";
+  res.json({
+    success: true,
+    data: [],
+    location: rawCity || null,
+    message: "Location directory is not currently enabled.",
+  });
 });
 
 // =========================================================
@@ -499,55 +404,13 @@ router.get("/recommendations", verifyToken, async (req, res) => {
 });
 
 // =========================================================
-// 5. BIRTHDAY & ANNIVERSARY CELEBRATIONS
+// 5. ANNIVERSARY CELEBRATIONS
 // =========================================================
 router.get("/celebrations", verifyToken, async (req, res) => {
   try {
-    const today = new Date();
-    const day = today.getDate();
-    const month = today.getMonth() + 1;
-    const currentYear = today.getFullYear();
-
-    const birthdays = await UserProfile.aggregate([
-      {
-        $match: {
-          dateOfBirth: { $exists: true, $ne: null },
-        },
-      },
-      {
-        $lookup: {
-          from: "usersettings",
-          localField: "userId",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      {
-        $unwind: {
-          path: "$settings",
-          preserveNullAndEmptyArrays: true,
-        },
-      },
-      {
-        $project: {
-          _id: "$userId",
-          userId: 1,
-          fullName: 1,
-          profilePicture: 1,
-          jobTitle: 1,
-          dobDay: { $dayOfMonth: "$dateOfBirth" },
-          dobMonth: { $month: "$dateOfBirth" },
-          isVisible: { $ifNull: ["$settings.isBirthdayVisible", true] },
-        },
-      },
-      {
-        $match: {
-          dobDay: day,
-          dobMonth: month,
-          isVisible: true,
-        },
-      },
-    ]);
+    const currentYear = new Date().getFullYear();
+    // Birthdays are not stored in UserProfile; return empty array without scanning the collection
+    const birthdays = [];
 
     const milestoneYears = [];
     for (let i = 5; i <= 60; i += 5) {
@@ -653,18 +516,32 @@ router.get("/verify/:id", verifyIdLimiter, async (req, res) => {
     const profile = await UserProfile.findOne({ alumniId: formattedId });
     if (!profile) return res.status(404).json({ message: "ID not found" });
 
-    const auth = await UserAuth.findById(profile.userId);
+    const auth = await UserAuth.findById(profile.userId)
+      .select("isVerified")
+      .lean();
+    const isActive = Boolean(auth?.isVerified);
 
-    const publicProfile = {
-      fullName: profile.fullName,
-      profilePicture: profile.profilePicture,
-      programmeTitle: profile.programmeTitle,
-      yearOfAttendance: profile.yearOfAttendance,
-      alumniId: profile.alumniId,
-      status: auth?.isVerified ? "Active" : "Pending",
-      jobTitle: profile.jobTitle,
-      organization: profile.organization,
-    };
+    const publicProfile = isActive
+      ? {
+          fullName: profile.fullName,
+          profilePicture: profile.profilePicture,
+          programmeTitle: profile.programmeTitle,
+          yearOfAttendance: profile.yearOfAttendance,
+          alumniId: profile.alumniId,
+          status: "Active",
+          jobTitle: profile.jobTitle,
+          organization: profile.organization,
+        }
+      : {
+          fullName: "Verification Pending",
+          profilePicture: "",
+          programmeTitle: profile.programmeTitle || "",
+          yearOfAttendance: profile.yearOfAttendance || null,
+          alumniId: profile.alumniId,
+          status: "Pending",
+          jobTitle: "",
+          organization: "",
+        };
 
     res.json(publicProfile);
   } catch (err) {

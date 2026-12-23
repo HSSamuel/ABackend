@@ -75,13 +75,18 @@ exports.generateToken = async (req, res) => {
       if (!mongoose.Types.ObjectId.isValid(groupId)) {
         return res.status(400).json({ error: "Invalid groupId" });
       }
+      if (!safeChannel.startsWith(`call_grp_${groupId}_`)) {
+        return res
+          .status(403)
+          .json({ error: "Channel does not belong to this group." });
+      }
       const isMember = await Group.exists({ _id: groupId, members: userId });
       if (!isMember) {
         return res
           .status(403)
           .json({ error: "You are not a member of this group." });
       }
-    } else if (process.env.REQUIRE_CALL_LOG === "true") {
+    } else if (process.env.REQUIRE_CALL_LOG !== "false") {
       return res
         .status(404)
         .json({ error: "Active call session not found for this channel." });

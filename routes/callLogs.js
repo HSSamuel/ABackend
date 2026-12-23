@@ -3,6 +3,8 @@ const mongoose = require("mongoose");
 const CallLog = require("../models/CallLog");
 const UserProfile = require("../models/UserProfile");
 const verify = require("./verifyToken");
+const { sendPersonalNotification } = require("../utils/notificationHandler");
+const { cancelCallTimersForChannel } = require("../services/socketService");
 
 // ==========================================
 // 1. GET MY CALL HISTORY (Batched, No N+1)
@@ -43,13 +45,16 @@ router.get("/", verify, async (req, res) => {
       const otherId = isCaller ? log.receiver : log.caller;
       const profile = profileMap[otherId.toString()];
 
+      const fallbackName = isCaller ? log.receiverName : log.callerName;
+      const fallbackPic = isCaller ? log.receiverPic : log.callerPic;
+
       return {
         _id: log._id,
         type: _determineType(log, isCaller),
         callType: log.callType || "voice",
         remoteId: otherId,
-        remoteName: profile ? profile.fullName : "Unknown User",
-        remotePic: profile ? profile.profilePicture : "",
+        remoteName: profile?.fullName || fallbackName || "Unknown User",
+        remotePic: profile?.profilePicture || fallbackPic || "",
         status: log.status,
         duration: log.duration,
         createdAt: log.createdAt,
@@ -71,7 +76,68 @@ function _determineType(log, isCaller) {
 }
 
 // ==========================================
-// 2. DELETE CALL LOG (Soft Delete)
+// 2. DECLINE INCOMING CALL (Background CallKit REST Fallback)
+// ==========================================
+router.post("/decline", verify, async (req, res) => {
+  try {
+    const { channelName, targetUserId, reason } = req.body || {};
+    const userId = req.user._id;
+    const safeChannel =
+      typeof channelName === "string" ? channelName.trim() : "";
+
+    const filter = { receiver: userId, status: "initiated" };
+    if (safeChannel) {
+      filter.channelName = safeChannel;
+    } else if (
+      targetUserId &&
+      mongoose.Types.ObjectId.isValid(targetUserId)
+    ) {
+      filter.caller = targetUserId;
+    } else {
+      return res
+        .status(400)
+        .json({ success: false, message: "channelName or targetUserId required" });
+    }
+
+    const updatedLog = await CallLog.findOneAndUpdate(
+      filter,
+      { status: "declined", endTime: new Date() },
+      { sort: { createdAt: -1 }, new: true },
+    ).lean();
+
+    if (!updatedLog) {
+      return res.status(200).json({ success: true, message: "No active call to decline" });
+    }
+
+    const callerId = updatedLog.caller.toString();
+    const resolvedChannel = updatedLog.channelName;
+    const declineReason =
+      typeof reason === "string" && reason.trim() ? reason.trim() : "declined";
+
+    cancelCallTimersForChannel(resolvedChannel);
+
+    if (req.io) {
+      req.io.to(callerId).emit("call_rejected", {
+        callerId: userId.toString(),
+        channelName: resolvedChannel,
+        reason: declineReason,
+      });
+    }
+
+    sendPersonalNotification(callerId, "", "", {
+      type: "call_rejected",
+      channelName: resolvedChannel,
+      reason: declineReason,
+    }).catch(() => {});
+
+    res.status(200).json({ success: true, message: "Call declined" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ==========================================
+// 3. DELETE CALL LOG (Soft Delete)
 // ==========================================
 router.delete("/:id", verify, async (req, res) => {
   try {

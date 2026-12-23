@@ -49,21 +49,43 @@ const BLOCKED_DOC_MIMES = new Set([
 
 const docStorage = new CloudinaryStorage({
   cloudinary: cloudinary,
-  params: {
-    folder: "ascon_group_docs",
-    resource_type: "raw",
-    format: async (req, file) => {
-      if (!file.originalname.includes(".")) return undefined;
-      return file.originalname.split(".").pop().toLowerCase();
-    },
-    public_id: (req, file) => {
-      const cleanName = file.originalname
-        .replace(/\.[^/.]+$/, "")
-        .replace(/[^a-zA-Z0-9]/g, "_");
-      return `${cleanName}_${Date.now()}`;
-    },
+  params: async (req, file) => {
+    const hasExt = (file.originalname || "").includes(".");
+    const ext = hasExt
+      ? file.originalname.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "")
+      : "";
+    const cleanName = (file.originalname || "document")
+      .replace(/\.[^/.]+$/, "")
+      .replace(/[^a-zA-Z0-9]/g, "_");
+
+    return {
+      folder: "ascon_group_docs",
+      resource_type: "raw",
+      // Cloudinary ignores `format` on raw resources, so the extension MUST live in public_id
+      public_id: ext ? `${cleanName}_${Date.now()}.${ext}` : `${cleanName}_${Date.now()}`,
+    };
   },
 });
+
+const cleanupGroupUpload = async (file, resourceType = "image") => {
+  if (!file || !file.filename) return;
+  try {
+    await cloudinary.uploader.destroy(file.filename, {
+      resource_type: resourceType,
+    });
+  } catch (err) {
+    console.error("Failed to cleanup group upload:", err.message);
+  }
+};
+
+const extractCloudinaryPublicId = (url, folder, isRaw = false) => {
+  if (typeof url !== "string") return null;
+  const pattern = isRaw
+    ? new RegExp(`/(${folder}/[^?#]+)(?:[?#]|$)`)
+    : new RegExp(`/(${folder}/[^.?#]+?)(?:\\.[a-zA-Z0-9]+)?(?:[?#]|$)`);
+  const match = url.match(pattern);
+  return match ? decodeURIComponent(match[1]) : null;
+};
 const uploadDoc = multer({
   storage: docStorage,
   limits: { fileSize: 15 * 1024 * 1024 },
@@ -156,7 +178,8 @@ router.get("/:groupId/info", verifyToken, verifyGroupMember, async (req, res) =>
         ...group,
         members: enrichedMembers,
         admins: group.admins || [],
-        isCurrentUserAdmin: isUserAdmin(group, req.user._id),
+        isCurrentUserAdmin:
+          isUserAdmin(group, req.user._id) || Boolean(req.user.isAdmin),
       },
     });
   } catch (err) {
@@ -177,8 +200,20 @@ router.put(
       const group = req.group;
 
       if (req.file) {
+        const previousIcon = group.icon;
         group.icon = req.file.path;
         await group.save();
+
+        if (previousIcon && previousIcon !== req.file.path) {
+          const oldPublicId = extractCloudinaryPublicId(
+            previousIcon,
+            "ascon_groups",
+          );
+          if (oldPublicId) {
+            cloudinary.uploader.destroy(oldPublicId).catch(() => {});
+          }
+        }
+
         res.json({
           success: true,
           message: "Group icon updated!",
@@ -188,6 +223,7 @@ router.put(
         res.status(400).json({ message: "No image uploaded." });
       }
     } catch (err) {
+      await cleanupGroupUpload(req.file, "image");
       res.status(500).json({ message: err.message });
     }
   },
@@ -225,6 +261,7 @@ router.post(
         data: newFile,
       });
     } catch (err) {
+      await cleanupGroupUpload(req.file, "raw");
       console.error("Upload Error:", err);
       res.status(500).json({ message: "Upload failed: " + err.message });
     }
@@ -299,6 +336,17 @@ router.delete(
 
       await GroupFile.findByIdAndDelete(file._id);
 
+      const rawPublicId = extractCloudinaryPublicId(
+        file.fileUrl,
+        "ascon_group_docs",
+        true,
+      );
+      if (rawPublicId) {
+        cloudinary.uploader
+          .destroy(rawPublicId, { resource_type: "raw" })
+          .catch(() => {});
+      }
+
       res.json({ success: true, message: "File deleted successfully" });
     } catch (err) {
       res.status(500).json({ message: err.message });
@@ -332,9 +380,12 @@ router.get("/my-groups", verifyToken, async (req, res) => {
 // Toggle Admin (Blocks non-member takeover & non-member promotion)
 router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
   try {
-    const { targetUserId } = req.body;
-    if (!targetUserId) {
-      return res.status(400).json({ message: "targetUserId is required." });
+    if (!mongoose.Types.ObjectId.isValid(req.params.groupId)) {
+      return res.status(400).json({ message: "Invalid group ID." });
+    }
+    const { targetUserId } = req.body || {};
+    if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(400).json({ message: "Valid targetUserId is required." });
     }
 
     const group = await Group.findById(req.params.groupId);
@@ -375,9 +426,12 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
 
     if (index === -1) {
       if (isValidSelfClaim) {
-        // Atomic guard against two members claiming simultaneously
+        // Atomic guard against two members claiming simultaneously (handles legacy missing admins field)
         const claimed = await Group.findOneAndUpdate(
-          { _id: group._id, admins: { $size: 0 } },
+          {
+            _id: group._id,
+            $or: [{ admins: { $exists: false } }, { admins: { $size: 0 } }],
+          },
           { $addToSet: { admins: targetUserId } },
           { new: true },
         );
@@ -438,6 +492,12 @@ router.put(
       }
       const group = req.group;
       const targetStr = targetUserId.toString();
+
+      if (!isUserMember(group, targetStr)) {
+        return res
+          .status(404)
+          .json({ message: "User is not a member of this group." });
+      }
 
       if (
         isUserAdmin(group, targetStr) &&
@@ -636,6 +696,12 @@ router.put(
           .json({ message: "Unauthorized to edit this notice." });
       }
 
+      if (!title && !content) {
+        return res
+          .status(400)
+          .json({ message: "Provide a title or content to update." });
+      }
+
       if (title) notice.title = title.slice(0, 200);
       if (content) notice.content = content.slice(0, 3000);
       await group.save();
@@ -654,8 +720,20 @@ router.delete(
   async (req, res) => {
     try {
       const group = req.group;
+      const previousIcon = group.icon;
       group.icon = "";
       await group.save();
+
+      if (previousIcon) {
+        const oldPublicId = extractCloudinaryPublicId(
+          previousIcon,
+          "ascon_groups",
+        );
+        if (oldPublicId) {
+          cloudinary.uploader.destroy(oldPublicId).catch(() => {});
+        }
+      }
+
       res.json({ success: true, message: "Group icon removed." });
     } catch (err) {
       res.status(500).json({ message: err.message });

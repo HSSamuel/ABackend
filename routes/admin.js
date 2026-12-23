@@ -82,12 +82,33 @@ const verifyEditor = [verifyToken, checkEditor];
 // ==========================================
 // 🛡️ VALIDATION SCHEMAS
 // ==========================================
+const cleanupContentImageUrls = async (doc) => {
+  if (!doc) return;
+  const urls = new Set([
+    ...(Array.isArray(doc.images) ? doc.images : []),
+    ...(doc.image ? [doc.image] : []),
+  ]);
+  const publicIds = [];
+  for (const url of urls) {
+    if (typeof url !== "string") continue;
+    const match = url.match(
+      /\/((?:ascon_events|ascon_content)\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+    );
+    if (match) publicIds.push(decodeURIComponent(match[1]));
+  }
+  if (publicIds.length > 0) {
+    await Promise.allSettled(
+      publicIds.map((pid) => cloudinary.uploader.destroy(pid)),
+    );
+  }
+};
+
 const eventSchema = Joi.object({
-  title: Joi.string().min(5).required(),
-  description: Joi.string().min(10).required(),
+  title: Joi.string().trim().min(5).max(200).required(),
+  description: Joi.string().trim().min(10).max(5000).required(),
   date: Joi.date().optional(),
-  time: Joi.string().optional().allow(""),
-  location: Joi.string().optional().allow(""),
+  time: Joi.string().trim().max(100).optional().allow(""),
+  location: Joi.string().trim().max(250).optional().allow(""),
   type: Joi.string()
     .valid(
       "News",
@@ -102,16 +123,26 @@ const eventSchema = Joi.object({
       "Induction",
     )
     .default("News"),
-  image: Joi.string().optional().allow(""),
+  image: Joi.string()
+    .trim()
+    .uri({ scheme: ["http", "https"] })
+    .max(1000)
+    .optional()
+    .allow(""),
 });
 
 const programmeSchema = Joi.object({
-  title: Joi.string().min(3).required(),
-  description: Joi.string().min(5).required(),
-  location: Joi.string().required(),
-  duration: Joi.string().required(),
-  fee: Joi.string().optional().allow(""),
-  image: Joi.string().optional().allow(""),
+  title: Joi.string().trim().min(3).max(200).required(),
+  description: Joi.string().trim().min(5).max(5000).required(),
+  location: Joi.string().trim().max(250).required(),
+  duration: Joi.string().trim().max(120).required(),
+  fee: Joi.string().trim().max(120).optional().allow(""),
+  image: Joi.string()
+    .trim()
+    .uri({ scheme: ["http", "https"] })
+    .max(1000)
+    .optional()
+    .allow(""),
 });
 
 // ==========================================
@@ -148,42 +179,7 @@ router.get("/users", verifyAdmin, async (req, res) => {
     const search = (req.query.search || "").trim();
     const skip = (page - 1) * limit;
 
-    let matchQuery = {};
-    if (search) {
-      const safeSearch = escapeRegex(search);
-      matchQuery = {
-        $or: [
-          { "profile.fullName": { $regex: safeSearch, $options: "i" } },
-          { email: { $regex: safeSearch, $options: "i" } },
-          { "profile.alumniId": { $regex: safeSearch, $options: "i" } },
-          { "profile.programmeTitle": { $regex: safeSearch, $options: "i" } },
-        ],
-      };
-    }
-
-    const users = await UserAuth.aggregate([
-      {
-        $lookup: {
-          from: "userprofiles",
-          localField: "_id",
-          foreignField: "userId",
-          as: "profile",
-        },
-      },
-      { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: "usersettings",
-          localField: "_id",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      { $unwind: { path: "$settings", preserveNullAndEmptyArrays: true } },
-      { $match: matchQuery },
-      { $sort: { isAdmin: -1, createdAt: -1 } },
-      { $skip: skip },
-      { $limit: limit },
+    const projectAndFormatStages = [
       {
         $project: {
           password: 0,
@@ -204,22 +200,92 @@ router.get("/users", verifyAdmin, async (req, res) => {
           profilePicture: "$profile.profilePicture",
         },
       },
-    ]);
+    ];
 
-    const totalPipeline = await UserAuth.aggregate([
-      {
-        $lookup: {
-          from: "userprofiles",
-          localField: "_id",
-          foreignField: "userId",
-          as: "profile",
+    let users = [];
+    let total = 0;
+
+    if (!search) {
+      // Fast path: sort & paginate UserAuth BEFORE joining profiles/settings
+      [users, total] = await Promise.all([
+        UserAuth.aggregate([
+          { $sort: { isAdmin: -1, createdAt: -1 } },
+          { $skip: skip },
+          { $limit: limit },
+          {
+            $lookup: {
+              from: "userprofiles",
+              localField: "_id",
+              foreignField: "userId",
+              as: "profile",
+            },
+          },
+          { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
+          {
+            $lookup: {
+              from: "usersettings",
+              localField: "_id",
+              foreignField: "userId",
+              as: "settings",
+            },
+          },
+          { $unwind: { path: "$settings", preserveNullAndEmptyArrays: true } },
+          ...projectAndFormatStages,
+        ]),
+        UserAuth.countDocuments(),
+      ]);
+    } else {
+      const safeSearch = escapeRegex(search);
+      const matchQuery = {
+        $or: [
+          { "profile.fullName": { $regex: safeSearch, $options: "i" } },
+          { email: { $regex: safeSearch, $options: "i" } },
+          { "profile.alumniId": { $regex: safeSearch, $options: "i" } },
+          { "profile.programmeTitle": { $regex: safeSearch, $options: "i" } },
+        ],
+      };
+
+      const [facetResult] = await UserAuth.aggregate([
+        {
+          $lookup: {
+            from: "userprofiles",
+            localField: "_id",
+            foreignField: "userId",
+            as: "profile",
+          },
         },
-      },
-      { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
-      { $match: matchQuery },
-      { $count: "total" },
-    ]);
-    const total = totalPipeline.length > 0 ? totalPipeline[0].total : 0;
+        { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
+        { $match: matchQuery },
+        {
+          $facet: {
+            users: [
+              { $sort: { isAdmin: -1, createdAt: -1 } },
+              { $skip: skip },
+              { $limit: limit },
+              {
+                $lookup: {
+                  from: "usersettings",
+                  localField: "_id",
+                  foreignField: "userId",
+                  as: "settings",
+                },
+              },
+              {
+                $unwind: {
+                  path: "$settings",
+                  preserveNullAndEmptyArrays: true,
+                },
+              },
+              ...projectAndFormatStages,
+            ],
+            totalCount: [{ $count: "total" }],
+          },
+        },
+      ]);
+
+      users = facetResult?.users || [];
+      total = facetResult?.totalCount?.[0]?.total || 0;
+    }
 
     res.json({ users, total, page, pages: Math.ceil(total / limit) });
   } catch (err) {
@@ -248,7 +314,15 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       UserProfile.findOneAndDelete({ userId }),
       UserSettings.findOneAndDelete({ userId }),
       Notification.deleteMany({ recipientId: userId }),
+      Notification.updateMany(
+        { $or: [{ readBy: userId }, { deletedBy: userId }] },
+        { $pull: { readBy: userId, deletedBy: userId } },
+      ),
       Message.deleteMany({ sender: userId }),
+      Message.updateMany(
+        { "reactions.userId": userId.toString() },
+        { $pull: { reactions: { userId: userId.toString() } } },
+      ),
       Group.updateMany(
         { $or: [{ members: userId }, { admins: userId }] },
         { $pull: { members: userId, admins: userId } },
@@ -359,6 +433,29 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
 
     userAuth.isVerified = true;
     await Promise.all([userAuth.save(), userProfile.save()]);
+
+    if (userProfile.yearOfAttendance) {
+      const classGroupName = `Class of ${userProfile.yearOfAttendance}`;
+      Group.findOneAndUpdate(
+        { name: classGroupName, type: "Class" },
+        {
+          $addToSet: { members: userAuth._id },
+          $setOnInsert: {
+            description: `Official group for the ${classGroupName}`,
+          },
+        },
+        { upsert: true, new: true },
+      )
+        .then((grp) => {
+          if (grp) {
+            return Conversation.updateOne(
+              { groupId: grp._id },
+              { $addToSet: { participants: userAuth._id } },
+            );
+          }
+        })
+        .catch((e) => console.error("Verify Group Sync Error:", e));
+    }
 
     sendPersonalNotification(
       userAuth._id,
@@ -487,6 +584,7 @@ router.delete("/events/:id", verifyEditor, async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ message: "Event not found." });
     }
+    cleanupContentImageUrls(deleted).catch(() => {});
     res.json({ message: "Event deleted." });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -651,6 +749,7 @@ router.delete("/programmes/:id", verifyEditor, async (req, res) => {
     if (!deleted) {
       return res.status(404).json({ message: "Programme not found." });
     }
+    cleanupContentImageUrls(deleted).catch(() => {});
     res.json({ message: "Programme deleted." });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -662,22 +761,57 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
-    const { year } = req.body;
+    const { year } = req.body || {};
     const profile = await UserProfile.findOne({ userId: req.params.id });
     if (!profile)
       return res.status(404).json({ message: "User Profile not found" });
 
     const parsedYear = year ? Number(year) : new Date().getFullYear();
-    const currentYear = new Date().getFullYear();
-    if (isNaN(parsedYear) || parsedYear < 1973 || parsedYear > currentYear) {
-      return res
-        .status(400)
-        .json({ message: `Year must be between 1973 and ${currentYear}.` });
+    const maxYear = new Date().getFullYear() + 1;
+    if (
+      !Number.isInteger(parsedYear) ||
+      parsedYear < 1973 ||
+      parsedYear > maxYear
+    ) {
+      return res.status(400).json({
+        message: `Year must be a whole number between 1973 and ${maxYear}.`,
+      });
     }
 
+    const oldYear = profile.yearOfAttendance;
     profile.alumniId = await generateAlumniId(parsedYear);
     profile.yearOfAttendance = parsedYear;
     await profile.save();
+
+    if (Number(oldYear) !== parsedYear) {
+      if (oldYear) {
+        const oldGroup = await Group.findOneAndUpdate(
+          { name: `Class of ${oldYear}`, type: "Class" },
+          { $pull: { members: req.params.id, admins: req.params.id } },
+        );
+        if (oldGroup) {
+          await Conversation.updateOne(
+            { groupId: oldGroup._id },
+            { $pull: { participants: req.params.id } },
+          );
+        }
+      }
+      const newGroupName = `Class of ${parsedYear}`;
+      const newGroup = await Group.findOneAndUpdate(
+        { name: newGroupName, type: "Class" },
+        {
+          $addToSet: { members: req.params.id },
+          $setOnInsert: { description: `Official group for the ${newGroupName}` },
+        },
+        { upsert: true, new: true },
+      );
+      if (newGroup) {
+        await Conversation.updateOne(
+          { groupId: newGroup._id },
+          { $addToSet: { participants: req.params.id } },
+        );
+      }
+    }
 
     res.json({ message: "ID Fixed Successfully!", alumniId: profile.alumniId });
   } catch (err) {

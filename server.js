@@ -14,6 +14,9 @@ const errorHandler = require("./utils/errorMiddleware");
 const AppError = require("./utils/AppError");
 const logger = require("./utils/logger");
 
+// Validate environment variables BEFORE loading services (e.g., Firebase Admin)
+validateEnv();
+
 const { initializeSocket, closeSocket } = require("./services/socketService");
 const runWeeklySmartMatch = require("./services/smartMatchCron");
 const configRoutes = require("./routes/config");
@@ -22,11 +25,15 @@ const configRoutes = require("./routes/config");
 const app = express();
 const server = http.createServer(app);
 
-// ✅ FIX: Allows dynamic configuration via Render/VPS environment variables, defaulting to 1
-const proxyDepth = process.env.PROXY_DEPTH || 1;
-app.set("trust proxy", Number(proxyDepth));
-
-validateEnv();
+// ✅ FIX: Safely parse PROXY_DEPTH for Render/VPS reverse proxies, defaulting to 1
+const rawProxyDepth = process.env.PROXY_DEPTH?.trim();
+const parsedProxyDepth = rawProxyDepth ? Number(rawProxyDepth) : 1;
+app.set(
+  "trust proxy",
+  Number.isInteger(parsedProxyDepth) && parsedProxyDepth >= 0
+    ? parsedProxyDepth
+    : 1,
+);
 
 // ==========================================
 // 🛡️ MIDDLEWARE
@@ -90,9 +97,9 @@ if (process.env.NODE_ENV !== "production") {
 const getOrigins = () => {
   // 1. Look for the environment variable first (Best Practice)
   if (process.env.ALLOWED_ORIGINS) {
-    return process.env.ALLOWED_ORIGINS.split(",").map((origin) =>
-      origin.trim(),
-    );
+    return process.env.ALLOWED_ORIGINS.split(",")
+      .map((origin) => origin.trim())
+      .filter(Boolean);
   }
 
   // 2. Safe fallback ONLY for local development
@@ -132,13 +139,15 @@ app.use(
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-// Express-5-safe NoSQL operator sanitization (strips keys starting with '$' or containing '.')
+const BLOCKED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+// Express-5-safe NoSQL operator & prototype-pollution sanitization
 const sanitizeMongoKeys = (value) => {
   if (Array.isArray(value)) {
     value.forEach(sanitizeMongoKeys);
   } else if (value && typeof value === "object") {
     for (const key of Object.keys(value)) {
-      if (key.startsWith("$") || key.includes(".")) {
+      if (key.startsWith("$") || key.includes(".") || BLOCKED_KEYS.has(key)) {
         delete value[key];
       } else {
         sanitizeMongoKeys(value[key]);
@@ -157,16 +166,6 @@ app.use((req, res, next) => {
 let ioInstance = null;
 app.use((req, res, next) => {
   req.io = ioInstance;
-  next();
-});app.use(express.urlencoded({ extended: true }));
-
-const ioPromise = initializeSocket(server, allowedOrigins).catch((err) => {
-  logger.error("❌ Socket initialization failed:", err);
-  return null;
-});
-
-app.use(async (req, res, next) => {
-  req.io = await ioPromise;
   next();
 });
 
@@ -223,6 +222,8 @@ mongoose.connection.on("disconnected", () => {
 
 logger.info("⏳ Attempting to connect to MongoDB...");
 
+let smartMatchTask = null;
+
 mongoose
   .connect(process.env.DB_CONNECT)
   .then(async () => {
@@ -235,7 +236,7 @@ mongoose
       ioInstance = null;
     }
 
-    runWeeklySmartMatch();
+    smartMatchTask = runWeeklySmartMatch();
 
     server.listen(PORT, () => {
       logger.info(`🚀 Server is running on port ${PORT}`);
@@ -264,17 +265,25 @@ const gracefulShutdown = async (signal) => {
   forceExitTimer.unref();
 
   try {
+    // 0. Stop scheduled background jobs
+    if (smartMatchTask && typeof smartMatchTask.stop === "function") {
+      smartMatchTask.stop();
+      logger.info("🛑 Scheduled cron tasks stopped.");
+    }
+
     // 1. Close Socket.IO FIRST so open WebSocket connections don't deadlock server.close()
     if (typeof closeSocket === "function") {
       await closeSocket();
     }
 
     // 2. Stop accepting new HTTP requests and drop idle keep-alive sockets
-    if (typeof server.closeIdleConnections === "function") {
-      server.closeIdleConnections();
+    if (server.listening) {
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+      await new Promise((resolve) => server.close(() => resolve()));
+      logger.info("🛑 HTTP server stopped accepting new requests.");
     }
-    await new Promise((resolve) => server.close(() => resolve()));
-    logger.info("🛑 HTTP server stopped accepting new requests.");
 
     // 3. Close MongoDB cleanly
     if (mongoose.connection.readyState === 1) {

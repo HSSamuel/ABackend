@@ -275,7 +275,13 @@ exports.register = asyncHandler(async (req, res) => {
     notifyPeersOfNewUser(newUserProfile).catch((e) => console.error(e));
 
     const token = jwt.sign(
-      { _id: savedAuth._id, isAdmin: false, canEdit: false, type: "access" },
+      {
+        _id: savedAuth._id,
+        isAdmin: false,
+        canEdit: false,
+        tv: 0,
+        type: "access",
+      },
       process.env.JWT_SECRET,
       { expiresIn: "1d" },
     );
@@ -337,6 +343,7 @@ exports.login = asyncHandler(async (req, res) => {
       _id: userAuth._id,
       isAdmin: userAuth.isAdmin,
       canEdit: userAuth.canEdit,
+      tv: userAuth.tokenVersion ?? 0,
       type: "access",
     },
     process.env.JWT_SECRET,
@@ -388,7 +395,11 @@ exports.login = asyncHandler(async (req, res) => {
 // 5. GOOGLE LOGIN
 // --------------------------------------------------------------------------
 exports.googleLogin = asyncHandler(async (req, res) => {
-  const { token, fcmToken } = req.body;
+  if (!process.env.GOOGLE_CLIENT_ID) {
+    throw new AppError("Google Sign-In is not configured on the server.", 500);
+  }
+
+  const { token, fcmToken } = req.body || {};
   if (!token || typeof token !== "string") {
     throw new AppError("Valid Google token is required.", 400);
   }
@@ -509,6 +520,14 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       console.error("Non-fatal: Google welcome email failed.", emailError),
     );
   } else {
+    // Prevent pre-account takeover: do not silently link Google Sign-In to an unverified local password account
+    if (userAuth.provider === "local") {
+      throw new AppError(
+        "This email is registered with a password. Please log in with your email and password.",
+        409,
+      );
+    }
+
     [userProfile, userSettings] = await Promise.all([
       UserProfile.findOne({ userId: userAuth._id }).lean(),
       UserSettings.findOne({ userId: userAuth._id }).lean(),
@@ -524,6 +543,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       _id: userAuth._id,
       isAdmin: userAuth.isAdmin,
       canEdit: userAuth.canEdit,
+      tv: userAuth.tokenVersion ?? 0,
       type: "access",
     },
     process.env.JWT_SECRET,
@@ -575,7 +595,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
 // 6. REFRESH TOKEN (ATOMIC ROTATION + HASHED STORAGE)
 // --------------------------------------------------------------------------
 exports.refreshToken = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.body;
+  const { refreshToken } = req.body || {};
   if (!refreshToken || typeof refreshToken !== "string") {
     throw new AppError("Refresh Token Required", 401);
   }
@@ -596,18 +616,46 @@ exports.refreshToken = asyncHandler(async (req, res) => {
   }
 
   const incomingHash = hashToken(refreshToken);
+  const newRefreshToken = jwt.sign(
+    { _id: verified._id, type: "refresh" },
+    process.env.REFRESH_SECRET,
+    { expiresIn: "30d" },
+  );
+  const newRefreshHash = hashToken(newRefreshToken);
 
-  // Atomically consume either the hashed token or a legacy plaintext token (zero-logout migration)
+  // Atomically remove consumed token (hashed or legacy plaintext) and append new hashed token in a single write
   const userAuth = await UserAuth.findOneAndUpdate(
     {
       _id: verified._id,
       isVerified: { $ne: false },
       refreshTokens: { $in: [incomingHash, refreshToken] },
     },
-    {
-      $pull: { refreshTokens: { $in: [incomingHash, refreshToken] } },
-    },
-    { new: true },
+    [
+      {
+        $set: {
+          refreshTokens: {
+            $slice: [
+              {
+                $concatArrays: [
+                  {
+                    $filter: {
+                      input: { $ifNull: ["$refreshTokens", []] },
+                      as: "t",
+                      cond: {
+                        $not: { $in: ["$$t", [incomingHash, refreshToken]] },
+                      },
+                    },
+                  },
+                  [newRefreshHash],
+                ],
+              },
+              -5,
+            ],
+          },
+        },
+      },
+    ],
+    { new: true, updatePipeline: true },
   );
 
   if (!userAuth) {
@@ -625,25 +673,11 @@ exports.refreshToken = asyncHandler(async (req, res) => {
       _id: userAuth._id,
       isAdmin: userAuth.isAdmin,
       canEdit: userAuth.canEdit,
+      tv: userAuth.tokenVersion ?? 0,
       type: "access",
     },
     process.env.JWT_SECRET,
     { expiresIn: "1d" },
-  );
-
-  const newRefreshToken = jwt.sign(
-    { _id: userAuth._id, type: "refresh" },
-    process.env.REFRESH_SECRET,
-    { expiresIn: "30d" },
-  );
-
-  await UserAuth.updateOne(
-    { _id: userAuth._id },
-    {
-      $push: {
-        refreshTokens: { $each: [hashToken(newRefreshToken)], $slice: -5 },
-      },
-    },
   );
 
   res.json({ token: newAccessToken, refreshToken: newRefreshToken });
@@ -653,11 +687,12 @@ exports.refreshToken = asyncHandler(async (req, res) => {
 // 7. FORGOT PASSWORD (NO ACCOUNT ENUMERATION + ESCAPED HTML)
 // --------------------------------------------------------------------------
 exports.forgotPassword = asyncHandler(async (req, res) => {
-  if (!req.body.email || typeof req.body.email !== "string") {
+  const { email: rawEmail } = req.body || {};
+  if (!rawEmail || typeof rawEmail !== "string") {
     throw new AppError("Email is required", 400);
   }
 
-  const email = req.body.email.toLowerCase().trim();
+  const email = rawEmail.toLowerCase().trim();
   const genericMsg =
     "If an account with that email exists, a password reset link has been sent.";
 
@@ -703,7 +738,7 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
 // 8. RESET PASSWORD EXECUTE
 // --------------------------------------------------------------------------
 exports.resetPassword = asyncHandler(async (req, res) => {
-  const { token, newPassword } = req.body;
+  const { token, newPassword } = req.body || {};
   if (!token || typeof token !== "string")
     throw new AppError("Invalid or missing reset token.", 400);
   if (
@@ -730,8 +765,16 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   userAuth.resetPasswordToken = undefined;
   userAuth.resetPasswordExpires = undefined;
   userAuth.refreshTokens = [];
+  userAuth.fcmTokens = [];
+  userAuth.tokenVersion = (userAuth.tokenVersion || 0) + 1;
+  userAuth.passwordChangedAt = new Date();
 
   await userAuth.save();
+
+  if (req.io) {
+    req.io.in(userAuth._id.toString()).disconnectSockets(true);
+  }
+
   res.json({ message: "Password updated successfully! Please login." });
 });
 
@@ -742,8 +785,9 @@ exports.logout = asyncHandler(async (req, res) => {
   const authenticatedUserId = req.user._id;
   const { fcmToken, refreshToken, logoutAllDevices } = req.body || {};
   const lastSeen = new Date();
+  let shouldMarkOffline = true;
 
-  if (logoutAllDevices) {
+  if (logoutAllDevices === true) {
     await UserAuth.updateOne(
       { _id: authenticatedUserId },
       {
@@ -753,9 +797,26 @@ exports.logout = asyncHandler(async (req, res) => {
           isOnline: false,
           lastSeen,
         },
+        $inc: { tokenVersion: 1 },
       },
     );
+
+    if (req.io) {
+      req.io.in(authenticatedUserId.toString()).disconnectSockets(true);
+    }
   } else {
+    if (req.io) {
+      try {
+        const activeSockets = await req.io
+          .in(authenticatedUserId.toString())
+          .fetchSockets();
+        // If user has other active sessions on another device, keep them online
+        if (activeSockets.length > 1) {
+          shouldMarkOffline = false;
+        }
+      } catch (_) {}
+    }
+
     const pullQuery = {};
     if (fcmToken && typeof fcmToken === "string" && fcmToken.trim() !== "") {
       pullQuery.fcmTokens = fcmToken.trim();
@@ -771,17 +832,20 @@ exports.logout = asyncHandler(async (req, res) => {
       };
     }
 
-    const updateOps = {
-      $set: { isOnline: false, lastSeen },
-    };
+    const updateOps = {};
+    if (shouldMarkOffline) {
+      updateOps.$set = { isOnline: false, lastSeen };
+    }
     if (Object.keys(pullQuery).length > 0) {
       updateOps.$pull = pullQuery;
     }
 
-    await UserAuth.updateOne({ _id: authenticatedUserId }, updateOps);
+    if (Object.keys(updateOps).length > 0) {
+      await UserAuth.updateOne({ _id: authenticatedUserId }, updateOps);
+    }
   }
 
-  if (req.io) {
+  if (shouldMarkOffline && req.io) {
     req.io.emit("user_status_update", {
       userId: authenticatedUserId,
       isOnline: false,

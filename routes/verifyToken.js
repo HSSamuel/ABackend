@@ -29,7 +29,7 @@ module.exports = async function (req, res, next) {
 
   try {
     const user = await UserAuth.findById(verified._id)
-      .select("_id email isAdmin canEdit canCreatePolls isVerified")
+      .select("_id email isAdmin canEdit canCreatePolls isVerified tokenVersion")
       .lean();
 
     if (!user) {
@@ -38,6 +38,12 @@ module.exports = async function (req, res, next) {
 
     if (user.isVerified === false) {
       return res.status(403).json({ message: "Account pending approval." });
+    }
+
+    if ((verified.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+      return res
+        .status(401)
+        .json({ message: "Session revoked. Please log in again." });
     }
 
     req.user = {

@@ -13,8 +13,18 @@ const conversationSchema = new mongoose.Schema(
     groupName: { type: String, default: "" },
     groupAdmin: { type: mongoose.Schema.Types.ObjectId, ref: "UserAuth" },
 
+    // Deterministic key for 1-on-1 DMs (sorted participant IDs) to prevent duplicate conversations
+    dmKey: { type: String },
+
     // ✅ Link to the Community Group ID
     groupId: { type: mongoose.Schema.Types.ObjectId, ref: "Group" },
+
+    // Per-user read watermark for group conversations (userId -> Date)
+    lastReadBy: {
+      type: Map,
+      of: Date,
+      default: {},
+    },
 
     // ✅ NEW: Soft Delete Tracking Array
     deletedFor: [{ type: mongoose.Schema.Types.ObjectId, ref: "UserAuth" }],
@@ -24,5 +34,6 @@ const conversationSchema = new mongoose.Schema(
 
 conversationSchema.index({ participants: 1, lastMessageAt: -1 });
 conversationSchema.index({ groupId: 1 }, { unique: true, sparse: true });
+conversationSchema.index({ dmKey: 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.model("Conversation", conversationSchema);

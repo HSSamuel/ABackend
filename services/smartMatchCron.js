@@ -6,7 +6,7 @@ const { sendPersonalNotification } = require("../utils/notificationHandler");
 
 const runWeeklySmartMatch = () => {
   // Runs every Tuesday at 9:00 AM WAT (Africa/Lagos)
-  cron.schedule(
+  return cron.schedule(
     "0 9 * * 2",
     async () => {
       logger.info("🤖 Starting Weekly Smart Match Engine...");

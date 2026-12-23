@@ -28,9 +28,11 @@ const userAuthSchema = new mongoose.Schema(
 
     provider: { type: String, default: "local", enum: ["local", "google"] },
 
-    // Password Reset
+    // Password Reset & Immediate Access-Token Revocation
     resetPasswordToken: { type: String, select: false },
     resetPasswordExpires: { type: Date, select: false },
+    tokenVersion: { type: Number, default: 0 },
+    passwordChangedAt: { type: Date },
 
     // Real-Time System (Needed at the Auth level for socket connection checks)
     isOnline: { type: Boolean, default: false },

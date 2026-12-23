@@ -81,6 +81,12 @@ const validateEnv = () => {
     );
   }
 
+  if (process.env.REQUIRE_CALL_LOG === "false") {
+    logger.warn(
+      "⚠️  WARNING: REQUIRE_CALL_LOG=false (legacy v2.1.0 compatibility mode). Remove this env var after Play Store clients upgrade.",
+    );
+  }
+
   logger.info(`🌍 Mode: ${process.env.NODE_ENV || "development"}`);
   logger.info("✅ Environment Variables Validated");
 };
