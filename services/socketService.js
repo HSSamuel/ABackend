@@ -3,7 +3,7 @@ const { createAdapter } = require("@socket.io/redis-adapter");
 const { createClient } = require("redis");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
-const admin = require("firebase-admin");
+const admin = require("../config/firebase");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const Group = require("../models/Group");
@@ -184,11 +184,12 @@ const initializeSocket = async (server, allowedOrigins = []) => {
       await handleConnection(socket, userId);
     });
 
-    socket.on("join_room", async (room) => {
+    socket.on("join_room", async (room, ack) => {
+      const safeAck = typeof ack === "function" ? ack : () => {};
       try {
-        if (!room || typeof room !== "string") return;
+        if (!room || typeof room !== "string") return safeAck({ ok: false });
         const roomId = room.trim();
-        if (!roomId || roomId === userId) return;
+        if (!roomId || roomId === userId) return safeAck({ ok: false });
 
         // 1. Conversation or Group ObjectId rooms — strictly verify membership
         if (mongoose.Types.ObjectId.isValid(roomId)) {
@@ -198,17 +199,18 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           ]);
           if (inConv || inGroup) {
             socket.join(roomId);
+            return safeAck({ ok: true });
           } else {
             logger.warn(
               `🚫 Blocked unauthorized join_room (${roomId}) by user ${userId}`,
             );
+            return safeAck({ ok: false });
           }
-          return;
         }
 
         // 2. Call channels ("call_...") — require active 1-on-1 CallLog participation or group membership
         if (roomId.startsWith("call_")) {
-          if (!CHANNEL_REGEX.test(roomId)) return;
+          if (!CHANNEL_REGEX.test(roomId)) return safeAck({ ok: false });
 
           const groupMatch = GROUP_CHANNEL_REGEX.exec(roomId);
           if (groupMatch) {
@@ -217,10 +219,10 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               logger.warn(
                 `🚫 Blocked unauthorized group call room join (${roomId}) by user ${userId}`,
               );
-              return;
+              return safeAck({ ok: false });
             }
             socket.join(roomId);
-            return;
+            return safeAck({ ok: true });
           }
 
           const existingCall = await CallLog.findOne({ channelName: roomId })
@@ -233,7 +235,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               logger.warn(
                 `🚫 Blocked join to ended call channel (${roomId}) by user ${userId}`,
               );
-              return;
+              return safeAck({ ok: false });
             }
 
             const isCallParticipant =
@@ -243,19 +245,22 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               logger.warn(
                 `🚫 Blocked unauthorized call channel join (${roomId}) by user ${userId}`,
               );
-              return;
+              return safeAck({ ok: false });
             }
           } else if (isStrictCallAuth()) {
             logger.warn(
               `🚫 Blocked join to unknown call channel (${roomId}) by user ${userId}`,
             );
-            return;
+            return safeAck({ ok: false });
           }
 
           socket.join(roomId);
+          return safeAck({ ok: true });
         }
+        return safeAck({ ok: false });
       } catch (err) {
         logger.error(`join_room error: ${err.message}`);
+        return safeAck({ ok: false });
       }
     });
 
@@ -299,7 +304,10 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
     socket.on("user_logout", async (uid) => {
       if (uid === userId) {
-        await forceOffline(userId);
+        const count = await getSocketCount(userId);
+        if (count <= 1) {
+          await forceOffline(userId);
+        }
       }
     });
 
@@ -390,8 +398,21 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
     socket.on("message_delivered", async ({ messageId, chatId } = {}) => {
       try {
-        if (!messageId || !chatId) return;
-        if (!(await isConversationParticipant(chatId, userId))) return;
+        if (
+          !messageId ||
+          !chatId ||
+          !mongoose.Types.ObjectId.isValid(messageId) ||
+          !mongoose.Types.ObjectId.isValid(chatId)
+        ) {
+          return;
+        }
+        const conv = await Conversation.findOne({
+          _id: chatId,
+          participants: userId,
+        })
+          .select("isGroup")
+          .lean();
+        if (!conv || conv.isGroup) return;
 
         const msg = await Message.findOneAndUpdate(
           {
@@ -530,9 +551,19 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         return;
       }
       socket.to(room).emit("participant_info", {
-        ...data,
         channelName: room,
         userId,
+        ...(Number.isInteger(data.uid) ? { uid: data.uid } : {}),
+        ...(typeof data.name === "string"
+          ? { name: data.name.trim().slice(0, 120) }
+          : {}),
+        ...(typeof data.avatar === "string"
+          ? { avatar: data.avatar.trim().slice(0, 512) }
+          : {}),
+        ...(typeof data.isMuted === "boolean" ? { isMuted: data.isMuted } : {}),
+        ...(typeof data.isVideoOn === "boolean"
+          ? { isVideoOn: data.isVideoOn }
+          : {}),
       });
     });
 
@@ -551,9 +582,23 @@ const initializeSocket = async (server, allowedOrigins = []) => {
     ) => {
       try {
         const entry = activeCallTimers.get(callKey);
+        const isGroupChannel =
+          Boolean(entry?.isGroupCall) || GROUP_CHANNEL_REGEX.test(channelName);
         if (entry) {
           clearCallTimers(entry);
           activeCallTimers.delete(callKey);
+        }
+
+        if (isGroupChannel) {
+          // Never kick the group host when one invitee times out or disconnects
+          if (receiverId) {
+            io.to(receiverId).emit("call_ended", {
+              channelName,
+              callerId,
+              reason,
+            });
+          }
+          return;
         }
 
         if (callerId && receiverId) {
@@ -564,7 +609,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
         const ongoingLog = await CallLog.findOne({
           channelName,
-          status: { $in: ["initiated", "ongoing"] },
+          status: { $in: ["initiated", "ringing", "ongoing"] },
         }).sort({ createdAt: -1 });
 
         if (ongoingLog) {
@@ -576,8 +621,8 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               ? Math.max(0, Math.round((endTime - ongoingLog.startTime) / 1000))
               : 0;
 
-          const updatedLog = await CallLog.findByIdAndUpdate(
-            ongoingLog._id,
+          const updatedLog = await CallLog.findOneAndUpdate(
+            { _id: ongoingLog._id, status: ongoingLog.status },
             { status: finalStatus, endTime, duration },
             { new: true },
           ).lean();
@@ -782,6 +827,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           }
         } catch (error) {
           logger.error("Error creating CallLog:", error);
+          return safeAck({ ok: false, reason: "server_error" });
         }
 
         socket.to(targetUserId).emit("incoming_call", {
@@ -800,27 +846,38 @@ const initializeSocket = async (server, allowedOrigins = []) => {
             logger.info(
               `Call Ring Timeout triggered for ${safeChannel} to user ${targetUserId}`,
             );
-            io.to(targetUserId)
-              .to(userId)
-              .emit("call_ended", {
+            if (isGroupCall) {
+              io.to(targetUserId).emit("call_ended", {
                 channelName: safeChannel,
+                callerId: userId,
                 reason: "No Answer",
               });
+            } else {
+              io.to(targetUserId)
+                .to(userId)
+                .emit("call_ended", {
+                  channelName: safeChannel,
+                  reason: "No Answer",
+                });
 
-            const updatedLog = await CallLog.findOneAndUpdate(
-              { channelName: safeChannel, status: "initiated" },
-              { status: "missed", endTime: new Date() },
-              { new: true },
-            ).lean();
+              const updatedLog = await CallLog.findOneAndUpdate(
+                {
+                  channelName: safeChannel,
+                  status: { $in: ["initiated", "ringing"] },
+                },
+                { status: "missed", endTime: new Date() },
+                { new: true },
+              ).lean();
 
-            if (updatedLog) {
-              await _emitEnrichedCallLog(
-                io,
-                socket,
-                updatedLog,
-                userId,
-                targetUserId,
-              );
+              if (updatedLog) {
+                await _emitEnrichedCallLog(
+                  io,
+                  socket,
+                  updatedLog,
+                  userId,
+                  targetUserId,
+                );
+              }
             }
             activeCallTimers.delete(callKey);
 
@@ -840,6 +897,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           caller: userId,
           receiver: targetUserId,
           channelName: safeChannel,
+          isGroupCall,
         });
       },
     );
@@ -893,6 +951,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           .emit("call_answered", { channelName: safeChannel });
       }
 
+      const isGroupChannel = GROUP_CHANNEL_REGEX.test(safeChannel);
       const callKey = `${safeChannel}_${userId}`;
       const existingEntry = activeCallTimers.get(callKey);
       clearCallTimers(existingEntry);
@@ -929,6 +988,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         caller: resolvedCallerId,
         receiver: userId,
         channelName: safeChannel,
+        isGroupCall: isGroupChannel,
       });
     });
 
@@ -984,11 +1044,12 @@ const initializeSocket = async (server, allowedOrigins = []) => {
             log.caller.toString() === userId ||
             log.receiver.toString() === userId;
           if (!isParticipant) return;
+          if (["ended", "missed", "declined"].includes(log.status)) return;
 
           let finalStatus = "ended";
           let duration = 0;
 
-          if (log.status === "initiated") {
+          if (log.status === "initiated" || log.status === "ringing") {
             finalStatus =
               userId.toString() === log.caller.toString()
                 ? "missed"
@@ -1001,21 +1062,20 @@ const initializeSocket = async (server, allowedOrigins = []) => {
             finalStatus = "ended";
           }
 
-          const updatedLog = await CallLog.findByIdAndUpdate(
-            log._id,
+          const updatedLog = await CallLog.findOneAndUpdate(
+            { _id: log._id, status: log.status },
             { status: finalStatus, endTime: new Date(), duration: duration },
             { new: true },
           ).lean();
+          if (!updatedLog) return;
 
-          if (updatedLog) {
-            await _emitEnrichedCallLog(
-              io,
-              socket,
-              updatedLog,
-              log.caller.toString(),
-              log.receiver.toString(),
-            );
-          }
+          await _emitEnrichedCallLog(
+            io,
+            socket,
+            updatedLog,
+            log.caller.toString(),
+            log.receiver.toString(),
+          );
 
           const otherParticipant =
             log.caller.toString() === userId
@@ -1057,13 +1117,27 @@ const initializeSocket = async (server, allowedOrigins = []) => {
       }
     });
 
-    socket.on("reject_call", async ({ targetUserId, reason } = {}) => {
+    socket.on("reject_call", async ({ targetUserId, channelName, reason } = {}) => {
       if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId))
         return;
 
+      const safeChannel =
+        typeof channelName === "string" && CHANNEL_REGEX.test(channelName.trim())
+          ? channelName.trim()
+          : null;
+      const safeReason =
+        typeof reason === "string" && reason.trim()
+          ? reason.trim().slice(0, 32)
+          : "user_busy";
+
       let activeMatch = null;
       for (const [key, data] of activeCallTimers.entries()) {
-        if (data.receiver === userId && data.caller === targetUserId) {
+        const channelMatches = !safeChannel || data.channelName === safeChannel;
+        if (
+          data.receiver === userId &&
+          data.caller === targetUserId &&
+          channelMatches
+        ) {
           clearCallTimers(data);
           activeCallTimers.delete(key);
           activeMatch = data;
@@ -1075,7 +1149,8 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         const initiatedLog = await CallLog.findOne({
           caller: targetUserId,
           receiver: userId,
-          status: "initiated",
+          ...(safeChannel ? { channelName: safeChannel } : {}),
+          status: { $in: ["initiated", "ringing"] },
         })
           .sort({ createdAt: -1 })
           .lean();
@@ -1083,15 +1158,20 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         activeMatch = { channelName: initiatedLog.channelName };
       }
 
-      io.to(targetUserId).emit("call_rejected", {
-        callerId: userId,
-        channelName: activeMatch.channelName,
-        reason: reason || "user_busy",
-      });
+      if (!activeMatch.isGroupCall) {
+        io.to(targetUserId).emit("call_rejected", {
+          callerId: userId,
+          channelName: activeMatch.channelName,
+          reason: safeReason,
+        });
+      }
 
       try {
         const updatedLog = await CallLog.findOneAndUpdate(
-          { channelName: activeMatch.channelName, status: "initiated" },
+          {
+            channelName: activeMatch.channelName,
+            status: { $in: ["initiated", "ringing"] },
+          },
           { status: "declined", endTime: new Date() },
           { new: true },
         ).lean();
@@ -1106,11 +1186,13 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           );
         }
 
-        await sendPersonalNotification(targetUserId, "", "", {
-          type: "call_rejected",
-          channelName: activeMatch.channelName,
-          reason: reason || "user_busy",
-        });
+        if (!activeMatch.isGroupCall) {
+          await sendPersonalNotification(targetUserId, "", "", {
+            type: "call_rejected",
+            channelName: activeMatch.channelName,
+            reason: safeReason,
+          });
+        }
       } catch (error) {
         logger.error("Error updating CallLog on busy reject:", error);
       }
@@ -1144,6 +1226,11 @@ const initializeSocket = async (server, allowedOrigins = []) => {
                   }
                 }
                 for (const [key, callData] of matchingEntries) {
+                  if (callData.isGroupCall && callData.caller === userId) {
+                    clearCallTimers(callData);
+                    activeCallTimers.delete(key);
+                    continue;
+                  }
                   await forceEndOngoingCall(
                     key,
                     callData.channelName,
@@ -1289,12 +1376,20 @@ const closeSocket = async () => {
   }
 
   if (redisClient && redisClient.isOpen) {
-    await redisClient.quit();
-    logger.info("🛑 Redis pub client disconnected.");
+    try {
+      await redisClient.quit();
+      logger.info("🛑 Redis pub client disconnected.");
+    } catch (e) {
+      logger.warn(`Redis pub quit error: ${e.message}`);
+    }
   }
   if (redisSubClient && redisSubClient.isOpen) {
-    await redisSubClient.quit();
-    logger.info("🛑 Redis sub client disconnected.");
+    try {
+      await redisSubClient.quit();
+      logger.info("🛑 Redis sub client disconnected.");
+    } catch (e) {
+      logger.warn(`Redis sub quit error: ${e.message}`);
+    }
   }
 };
 

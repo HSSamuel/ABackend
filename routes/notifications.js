@@ -14,9 +14,10 @@ router.post("/save-token", verify, async (req, res) => {
     token: Joi.string().max(512).allow(null, ""),
   });
 
-  const { error } = schema.validate(req.body);
+  const body = req.body || {};
+  const { error } = schema.validate(body);
 
-  const rawToken = req.body.fcmToken || req.body.token || "";
+  const rawToken = body.fcmToken || body.token || "";
   const token = typeof rawToken === "string" ? rawToken.trim() : "";
 
   if (error) {
@@ -64,33 +65,38 @@ router.post("/save-token", verify, async (req, res) => {
 // ==========================================
 router.get("/my-notifications", verify, async (req, res) => {
   try {
-    const notifications = await Notification.find({
-      $or: [{ recipientId: req.user._id }, { isBroadcast: true }],
-      // ✅ FILTER: Exclude notifications deleted by this user
-      deletedBy: { $ne: req.user._id },
-    })
-      .sort({ createdAt: -1 })
-      .limit(30);
+    const userObjId = new mongoose.Types.ObjectId(req.user._id);
+    const notifications = await Notification.aggregate([
+      {
+        $match: {
+          $or: [{ recipientId: userObjId }, { isBroadcast: true }],
+          deletedBy: { $ne: userObjId },
+        },
+      },
+      { $sort: { createdAt: -1 } },
+      { $limit: 30 },
+      {
+        $addFields: {
+          isRead: {
+            $cond: [
+              { $eq: ["$isBroadcast", true] },
+              { $in: [userObjId, { $ifNull: ["$readBy", []] }] },
+              { $eq: ["$isRead", true] },
+            ],
+          },
+        },
+      },
+      { $project: { readBy: 0, deletedBy: 0 } },
+    ]);
 
-    const currentUserIdStr = req.user._id.toString();
-    const result = notifications.map((n) => {
-      const doc = n.toObject();
-      const isRead = doc.isBroadcast
-        ? (doc.readBy || []).some((id) => id.toString() === currentUserIdStr)
-        : Boolean(doc.isRead);
-
+    const result = notifications.map((doc) => {
       let extractedSenderId = null;
       if (doc.data) {
         extractedSenderId =
           doc.data.id || doc.data.userId || doc.data.senderId || null;
       }
-
-      delete doc.readBy;
-      delete doc.deletedBy;
-
       return {
         ...doc,
-        isRead: isRead,
         senderId: extractedSenderId,
       };
     });
@@ -166,13 +172,16 @@ router.put("/:id/read", verify, async (req, res) => {
 // ==========================================
 router.delete("/clear/all", verify, async (req, res) => {
   try {
-    await Notification.updateMany(
-      {
-        $or: [{ recipientId: req.user._id }, { isBroadcast: true }],
-        deletedBy: { $ne: req.user._id },
-      },
-      { $addToSet: { deletedBy: req.user._id } },
-    );
+    await Promise.all([
+      Notification.deleteMany({
+        recipientId: req.user._id,
+        isBroadcast: { $ne: true },
+      }),
+      Notification.updateMany(
+        { isBroadcast: true, deletedBy: { $ne: req.user._id } },
+        { $addToSet: { deletedBy: req.user._id } },
+      ),
+    ]);
     res.json({ success: true, message: "All notifications cleared" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -180,7 +189,7 @@ router.delete("/clear/all", verify, async (req, res) => {
 });
 
 // ==========================================
-// 6. DELETE SINGLE NOTIFICATION (Soft Delete)
+// 6. DELETE SINGLE NOTIFICATION
 // ==========================================
 router.delete("/:id", verify, async (req, res) => {
   try {
@@ -190,7 +199,9 @@ router.delete("/:id", verify, async (req, res) => {
     const notification = await Notification.findOne({
       _id: req.params.id,
       $or: [{ recipientId: req.user._id }, { isBroadcast: true }],
-    });
+    })
+      .select("_id isBroadcast")
+      .lean();
 
     if (!notification) {
       return res
@@ -198,9 +209,13 @@ router.delete("/:id", verify, async (req, res) => {
         .json({ success: false, message: "Notification not found" });
     }
 
-    await Notification.findByIdAndUpdate(req.params.id, {
-      $addToSet: { deletedBy: req.user._id },
-    });
+    if (notification.isBroadcast) {
+      await Notification.findByIdAndUpdate(req.params.id, {
+        $addToSet: { deletedBy: req.user._id },
+      });
+    } else {
+      await Notification.findByIdAndDelete(req.params.id);
+    }
 
     res.json({ success: true, message: "Notification deleted" });
   } catch (err) {

@@ -9,6 +9,7 @@ const UpdatePost = require("../models/UpdatePost");
 const UserProfile = require("../models/UserProfile");
 const UserAuth = require("../models/UserAuth");
 const AppError = require("../utils/AppError");
+const { sanitizeBody } = require("../utils/sanitize");
 const verifyToken = require("./verifyToken");
 const {
   sendPersonalNotification,
@@ -50,6 +51,27 @@ const cleanupUpdateUploads = async (files) => {
   );
 };
 
+const cleanupUpdatePostImages = async (postDoc) => {
+  if (!postDoc) return;
+  const urls = new Set([
+    ...(Array.isArray(postDoc.mediaUrls) ? postDoc.mediaUrls : []),
+    ...(postDoc.mediaUrl ? [postDoc.mediaUrl] : []),
+  ]);
+  const publicIds = [];
+  for (const url of urls) {
+    if (typeof url !== "string") continue;
+    const match = url.match(
+      /\/(ascon_updates\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+    );
+    if (match) publicIds.push(decodeURIComponent(match[1]));
+  }
+  if (publicIds.length > 0) {
+    await Promise.allSettled(
+      publicIds.map((pid) => cloudinary.uploader.destroy(pid)),
+    );
+  }
+};
+
 const postCreateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
@@ -67,6 +89,7 @@ router.post(
   verifyToken,
   postCreateLimiter,
   upload.array("media", 5),
+  sanitizeBody,
   async (req, res) => {
   try {
     const { text } = req.body;
@@ -107,33 +130,31 @@ router.post(
 
     // Only broadcast globally for admin announcements to avoid platform-wide push spam
     if (req.user.isAdmin) {
-      try {
-        let previewText = "shared a new update.";
-        if (cleanText) {
-          previewText =
-            cleanText.length > 40
-              ? `"${cleanText.substring(0, 40)}..."`
-              : `"${cleanText}"`;
-        } else if (mediaUrls.length > 0) {
-          previewText = "shared a new photo.";
-        }
+      let previewText = "shared a new update.";
+      if (cleanText) {
+        previewText =
+          cleanText.length > 40
+            ? `"${cleanText.substring(0, 40)}..."`
+            : `"${cleanText}"`;
+      } else if (mediaUrls.length > 0) {
+        previewText = "shared a new photo.";
+      }
 
-        await sendBroadcastNotification(
-          "New Update",
-          `${authorName} ${previewText}`,
-          {
-            type: "new_update",
-            route: "updates",
-            id: savedPost._id.toString(),
-          },
-          authorProfile?.profilePicture || "",
-        );
-      } catch (notifyError) {
+      sendBroadcastNotification(
+        "New Update",
+        `${authorName} ${previewText}`,
+        {
+          type: "new_update",
+          route: "updates",
+          id: savedPost._id.toString(),
+        },
+        authorProfile?.profilePicture || "",
+      ).catch((notifyError) =>
         console.error(
           "Failed to broadcast new update notification:",
           notifyError.message,
-        );
-      }
+        ),
+      );
     }
 
     res.status(201).json({
@@ -433,7 +454,7 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
           {
             type: "post_comment",
             postId: post._id.toString(),
-            commentId: post.comments[post.comments.length - 1]._id.toString(),
+            commentId: commentId.toString(),
           },
         );
       } catch (notifyError) {
@@ -448,7 +469,7 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
       success: true,
       comment: {
         ...newComment,
-        _id: post.comments[post.comments.length - 1]._id,
+        _id: commentId,
         author: {
           _id: req.user._id,
           fullName: profile?.fullName || "Me",
@@ -555,9 +576,6 @@ router.put("/:id", verifyToken, async (req, res) => {
     }
     const cleanText =
       typeof req.body?.text === "string" ? req.body.text.trim() : "";
-    if (!cleanText) {
-      return res.status(400).json({ message: "Post text cannot be empty." });
-    }
     if (cleanText.length > 1000) {
       return res
         .status(400)
@@ -572,6 +590,13 @@ router.put("/:id", verifyToken, async (req, res) => {
 
     if (post.authorId.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: "Unauthorized" });
+    }
+
+    const hasMedia =
+      (Array.isArray(post.mediaUrls) && post.mediaUrls.length > 0) ||
+      Boolean(post.mediaUrl);
+    if (!cleanText && !hasMedia) {
+      return res.status(400).json({ message: "Post text cannot be empty." });
     }
 
     post.text = cleanText;
@@ -602,6 +627,7 @@ router.delete("/:id", verifyToken, async (req, res) => {
     }
 
     await UpdatePost.findByIdAndDelete(req.params.id);
+    cleanupUpdatePostImages(post).catch(() => {});
     res.status(200).json({ success: true, message: "Deleted" });
   } catch (err) {
     res.status(500).json({ message: err.message });

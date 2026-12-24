@@ -31,6 +31,17 @@ const escapeHtml = (str) =>
 const hashToken = (token) =>
   crypto.createHash("sha256").update(token).digest("hex");
 
+const signRefreshToken = (userId) =>
+  jwt.sign(
+    {
+      _id: userId,
+      type: "refresh",
+      jti: crypto.randomBytes(16).toString("hex"),
+    },
+    process.env.REFRESH_SECRET,
+    { expiresIn: "30d" },
+  );
+
 const cleanupUploadedFile = async (file) => {
   if (!file || !file.filename) return;
   try {
@@ -163,11 +174,7 @@ exports.register = asyncHandler(async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     const newAuthId = new mongoose.Types.ObjectId();
-    const refreshToken = jwt.sign(
-      { _id: newAuthId, type: "refresh" },
-      process.env.REFRESH_SECRET,
-      { expiresIn: "30d" },
-    );
+    const refreshToken = signRefreshToken(newAuthId);
     const cleanFcm = fcmToken && fcmToken.trim() !== "" ? fcmToken.trim() : null;
     if (cleanFcm) {
       await UserAuth.updateMany(
@@ -349,11 +356,7 @@ exports.login = asyncHandler(async (req, res) => {
     process.env.JWT_SECRET,
     { expiresIn: "1d" },
   );
-  const refreshToken = jwt.sign(
-    { _id: userAuth._id, type: "refresh" },
-    process.env.REFRESH_SECRET,
-    { expiresIn: "30d" },
-  );
+  const refreshToken = signRefreshToken(userAuth._id);
 
   const hashedRefresh = hashToken(refreshToken);
   const lastSeen = new Date();
@@ -549,11 +552,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
     process.env.JWT_SECRET,
     { expiresIn: "1d" },
   );
-  const refreshToken = jwt.sign(
-    { _id: userAuth._id, type: "refresh" },
-    process.env.REFRESH_SECRET,
-    { expiresIn: "30d" },
-  );
+  const refreshToken = signRefreshToken(userAuth._id);
 
   const hashedRefresh = hashToken(refreshToken);
   const lastSeen = new Date();
@@ -616,11 +615,7 @@ exports.refreshToken = asyncHandler(async (req, res) => {
   }
 
   const incomingHash = hashToken(refreshToken);
-  const newRefreshToken = jwt.sign(
-    { _id: verified._id, type: "refresh" },
-    process.env.REFRESH_SECRET,
-    { expiresIn: "30d" },
-  );
+  const newRefreshToken = signRefreshToken(verified._id);
   const newRefreshHash = hashToken(newRefreshToken);
 
   // Atomically remove consumed token (hashed or legacy plaintext) and append new hashed token in a single write

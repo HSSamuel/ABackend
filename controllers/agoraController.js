@@ -7,6 +7,20 @@ const logger = require("../utils/logger");
 const CHANNEL_REGEX = /^call_[a-zA-Z0-9_-]{4,58}$/;
 const MAX_CALL_DURATION_SECS = 2700; // 45 minutes hard cap
 
+const groupCallSessionSchema = new mongoose.Schema({
+  channelName: { type: String, required: true, unique: true },
+  groupId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Group",
+    required: true,
+  },
+  startedAt: { type: Date, default: Date.now },
+  createdAt: { type: Date, default: Date.now, expires: 7200 },
+});
+const GroupCallSession =
+  mongoose.models.GroupCallSession ||
+  mongoose.model("GroupCallSession", groupCallSessionSchema);
+
 exports.generateToken = async (req, res) => {
   const { channelName, uid, groupId } = req.body || {};
 
@@ -46,8 +60,8 @@ exports.generateToken = async (req, res) => {
 
     if (existingCall) {
       const isParticipant =
-        existingCall.caller.toString() === userId ||
-        existingCall.receiver.toString() === userId;
+        existingCall.caller?.toString() === userId ||
+        existingCall.receiver?.toString() === userId;
 
       if (!isParticipant) {
         return res
@@ -85,6 +99,44 @@ exports.generateToken = async (req, res) => {
         return res
           .status(403)
           .json({ error: "You are not a member of this group." });
+      }
+
+      let groupSession;
+      try {
+        groupSession = await GroupCallSession.findOneAndUpdate(
+          { channelName: safeChannel },
+          {
+            $setOnInsert: {
+              channelName: safeChannel,
+              groupId,
+              startedAt: new Date(),
+            },
+          },
+          { upsert: true, new: true },
+        ).lean();
+      } catch (upsertErr) {
+        if (upsertErr.code === 11000) {
+          groupSession = await GroupCallSession.findOne({
+            channelName: safeChannel,
+          }).lean();
+        } else {
+          throw upsertErr;
+        }
+      }
+
+      const anchorTime = new Date(
+        groupSession?.startedAt || groupSession?.createdAt || Date.now(),
+      ).getTime();
+      const elapsedSecs = Math.max(
+        0,
+        Math.floor((Date.now() - anchorTime) / 1000),
+      );
+      remainingDurationSecs = MAX_CALL_DURATION_SECS - elapsedSecs;
+
+      if (remainingDurationSecs <= 0) {
+        return res
+          .status(403)
+          .json({ error: "Maximum call duration reached." });
       }
     } else if (process.env.REQUIRE_CALL_LOG !== "false") {
       return res

@@ -8,6 +8,7 @@ const verifyToken = require("./verifyToken");
 const upload = require("../config/cloudinary");
 const { generateAlumniId } = require("../utils/idGenerator");
 const { notifyPeersOfNewUser } = require("../utils/notificationHandler");
+const { sanitizeMongoKeys } = require("../utils/sanitize");
 
 // =========================================================
 // ✅ CLEANED: Profile Completeness Logic
@@ -102,7 +103,7 @@ router.put("/update", verifyToken, (req, res) => {
         return res.status(404).json({ message: "User profile not found" });
       }
 
-      const body = req.body || {};
+      const body = sanitizeMongoKeys(req.body || {});
       const hasYearField = Object.prototype.hasOwnProperty.call(
         body,
         "yearOfAttendance",

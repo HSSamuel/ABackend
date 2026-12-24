@@ -33,7 +33,19 @@ const conversationSchema = new mongoose.Schema(
 );
 
 conversationSchema.index({ participants: 1, lastMessageAt: -1 });
-conversationSchema.index({ groupId: 1 }, { unique: true, sparse: true });
-conversationSchema.index({ dmKey: 1 }, { unique: true, sparse: true });
+conversationSchema.index(
+  { groupId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { groupId: { $type: "objectId" } },
+  },
+);
+conversationSchema.index(
+  { dmKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { dmKey: { $type: "string", $gt: "" } },
+  },
+);
 
 module.exports = mongoose.model("Conversation", conversationSchema);

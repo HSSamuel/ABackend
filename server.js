@@ -13,6 +13,7 @@ const validateEnv = require("./utils/validateEnv");
 const errorHandler = require("./utils/errorMiddleware");
 const AppError = require("./utils/AppError");
 const logger = require("./utils/logger");
+const { sanitizeMongoKeys } = require("./utils/sanitize");
 
 // Validate environment variables BEFORE loading services (e.g., Firebase Admin)
 validateEnv();
@@ -139,24 +140,6 @@ app.use(
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-const BLOCKED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-// Express-5-safe NoSQL operator & prototype-pollution sanitization
-const sanitizeMongoKeys = (value) => {
-  if (Array.isArray(value)) {
-    value.forEach(sanitizeMongoKeys);
-  } else if (value && typeof value === "object") {
-    for (const key of Object.keys(value)) {
-      if (key.startsWith("$") || key.includes(".") || BLOCKED_KEYS.has(key)) {
-        delete value[key];
-      } else {
-        sanitizeMongoKeys(value[key]);
-      }
-    }
-  }
-  return value;
-};
-
 app.use((req, res, next) => {
   if (req.body && typeof req.body === "object") sanitizeMongoKeys(req.body);
   if (req.params && typeof req.params === "object") sanitizeMongoKeys(req.params);
@@ -164,6 +147,7 @@ app.use((req, res, next) => {
 });
 
 let ioInstance = null;
+let isShuttingDown = false;
 app.use((req, res, next) => {
   req.io = ioInstance;
   next();
@@ -178,8 +162,9 @@ app.get("/", (req, res) => {
 
 app.get("/health", (req, res) => {
   const dbConnected = mongoose.connection.readyState === 1;
-  res.status(dbConnected ? 200 : 503).json({
-    status: dbConnected ? "ok" : "degraded",
+  const healthy = dbConnected && !isShuttingDown;
+  res.status(healthy ? 200 : 503).json({
+    status: isShuttingDown ? "shutting_down" : dbConnected ? "ok" : "degraded",
     db: dbConnected ? "connected" : "disconnected",
     uptime: Math.floor(process.uptime()),
   });
@@ -250,8 +235,6 @@ mongoose
 // ==========================================
 // 5. GRACEFUL SHUTDOWN HANDLING
 // ==========================================
-let isShuttingDown = false;
-
 const gracefulShutdown = async (signal) => {
   if (isShuttingDown) return;
   isShuttingDown = true;
@@ -286,7 +269,7 @@ const gracefulShutdown = async (signal) => {
     }
 
     // 3. Close MongoDB cleanly
-    if (mongoose.connection.readyState === 1) {
+    if (mongoose.connection.readyState !== 0) {
       await mongoose.connection.close(false);
       logger.info("🛑 MongoDB connection cleanly closed.");
     }

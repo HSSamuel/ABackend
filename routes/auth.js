@@ -13,6 +13,7 @@ const {
 } = require("../controllers/authController");
 
 const verifyToken = require("./verifyToken");
+const { sanitizeBody } = require("../utils/sanitize");
 
 const passwordResetLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
@@ -72,6 +73,7 @@ router.post(
   "/register",
   registerLimiter,
   upload.single("profilePicture"),
+  sanitizeBody,
   register,
 );
 

@@ -9,7 +9,7 @@ const UserProfile = require("../models/UserProfile");
 const verifyToken = require("./verifyToken");
 const {
   sendBroadcastNotification,
-  sendPersonalNotification,
+  sendToUsers,
 } = require("../utils/notificationHandler");
 
 // Protect voter anonymity: never expose other users' IDs while keeping v2.1.0 clients compatible
@@ -268,19 +268,15 @@ router.post("/", verifyToken, async (req, res) => {
       const membersToNotify = (targetGroup.members || []).filter(
         (id) => id.toString() !== req.user._id.toString(),
       );
-      Promise.allSettled(
-        membersToNotify.map((memberId) =>
-          sendPersonalNotification(
-            memberId.toString(),
-            `New Poll in ${targetGroup.name} 🗳️`,
-            poll.question,
-            {
-              route: "group_chat",
-              id: groupId.toString(),
-              groupId: groupId.toString(),
-            },
-          ),
-        ),
+      sendToUsers(
+        membersToNotify,
+        `New Poll in ${targetGroup.name} 🗳️`,
+        poll.question,
+        {
+          route: "group_chat",
+          id: groupId.toString(),
+          groupId: groupId.toString(),
+        },
       ).catch(() => {});
     } else {
       sendBroadcastNotification("New Global Poll!", poll.question, {

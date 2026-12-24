@@ -28,6 +28,11 @@ const INVALID_TOKEN_ERRORS = [
   "messaging/mismatched-credential",
 ];
 
+const truncateText = (value, maxLen) => {
+  const str = String(value ?? "");
+  return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
+};
+
 const stringifyDataPayload = (data = {}) => {
   const safeData = {};
   for (const [key, value] of Object.entries(data || {})) {
@@ -152,103 +157,179 @@ const sendBroadcastNotification = async (
   }
 };
 
-const sendPersonalNotification = async (userId, title, body, data = {}) => {
+const buildPersonalFcmMessage = (tokens, title, body, data = {}) => {
+  const isCall =
+    data.type === "call_offer" ||
+    data.type === "video_call" ||
+    data.type === "incoming_call" ||
+    data.type === "call_ended" ||
+    data.type === "call_rejected";
+  const isChat = data.type === "chat_message";
+
+  const safeTitle = truncateText(
+    title || (isChat ? "New Message" : "New Notification"),
+    120,
+  );
+  const safeBody = truncateText(
+    body || (isChat ? "" : "You have a new message"),
+    240,
+  );
+  const safeData = stringifyDataPayload(data);
+  const message = { tokens };
+
+  if (isCall) {
+    message.data = {
+      ...safeData,
+      type: data.type || "incoming_call",
+    };
+    message.android = { priority: "high" };
+    message.apns = {
+      headers: { "apns-priority": "10" },
+      payload: { aps: { "content-available": 1 } },
+    };
+  } else if (isChat) {
+    // Data-only for Android (rich reply/mark-read actions); APNS alert for iOS lock-screen visibility
+    message.data = {
+      ...safeData,
+      title: safeTitle,
+      body: safeBody,
+      click_action: "FLUTTER_NOTIFICATION_CLICK",
+    };
+    message.android = { priority: "high" };
+    message.apns = {
+      headers: { "apns-priority": "10" },
+      payload: {
+        aps: {
+          alert: { title: safeTitle, body: safeBody },
+          sound: "default",
+          "content-available": 1,
+          category: "CHAT_REPLY",
+        },
+      },
+    };
+  } else {
+    message.notification = {
+      title: safeTitle,
+      body: safeBody,
+    };
+    message.data = {
+      ...safeData,
+      click_action: "FLUTTER_NOTIFICATION_CLICK",
+    };
+    message.android = {
+      notification: {
+        channelId: "ascon_high_importance",
+        priority: "high",
+        sound: "default",
+        visibility: "public",
+      },
+    };
+    message.apns = {
+      payload: {
+        aps: { sound: "default" },
+      },
+    };
+  }
+
+  return message;
+};
+
+const sendToUsers = async (userIds, title, body, data = {}) => {
   try {
+    const uniqueIds = [
+      ...new Set(
+        (Array.isArray(userIds) ? userIds : [])
+          .filter(Boolean)
+          .map((id) => id.toString()),
+      ),
+    ];
+    if (uniqueIds.length === 0) return { delivered: false, successCount: 0 };
+
     const isCall =
       data.type === "call_offer" ||
       data.type === "video_call" ||
       data.type === "incoming_call" ||
       data.type === "call_ended" ||
       data.type === "call_rejected";
-
     const isChat = data.type === "chat_message";
 
-    // Persist non-call, non-chat personal notifications to the in-app bell feed
-    if (title && body && !isCall && !isChat) {
-      const newNotification = new Notification({
-        recipientId: userId,
-        title,
-        message: body,
-        isBroadcast: false,
-        data: data,
-      });
-      await newNotification.save();
-    }
-
-    if (!isFirebaseReady()) return;
-
-    const user = await UserAuth.findById(userId)
+    const users = await UserAuth.find({
+      _id: { $in: uniqueIds },
+      isVerified: { $ne: false },
+    })
       .select("_id +fcmTokens")
       .lean();
-    if (!user) return;
 
-    const uniqueTokens = getUniqueTokens(user);
-    if (uniqueTokens.length === 0) return;
+    if (users.length === 0) return { delivered: false, successCount: 0 };
 
-    const safeData = stringifyDataPayload(data);
-    let message = { tokens: uniqueTokens };
-
-    if (isCall) {
-      message.data = {
-        ...safeData,
-        type: data.type || "incoming_call",
-      };
-      message.android = { priority: "high" };
-      message.apns = {
-        headers: { "apns-priority": "10" },
-        payload: { aps: { "content-available": 1 } },
-      };
-    } else if (isChat) {
-      // Data-only payload so Flutter builds rich reply/mark-read actions
-      message.data = {
-        ...safeData,
-        title: String(title || "New Message"),
-        body: String(body || ""),
-        click_action: "FLUTTER_NOTIFICATION_CLICK",
-      };
-      message.android = { priority: "high" };
-      message.apns = {
-        payload: {
-          aps: {
-            "content-available": 1,
-            category: "CHAT_REPLY",
-          },
-        },
-      };
-    } else {
-      message.notification = {
-        title: String(title || "New Notification"),
-        body: String(body || "You have a new message"),
-      };
-      message.data = {
-        ...safeData,
-        click_action: "FLUTTER_NOTIFICATION_CLICK",
-      };
-      message.android = {
-        notification: {
-          channelId: "ascon_high_importance",
-          priority: "high",
-          sound: "default",
-          visibility: "public",
-        },
-      };
+    // Bulk-persist non-call, non-chat notifications in a single MongoDB write
+    if (title && body && !isCall && !isChat) {
+      const docs = users.map((u) => ({
+        recipientId: u._id,
+        title: truncateText(title, 120),
+        message: truncateText(body, 500),
+        isBroadcast: false,
+        data,
+      }));
+      await Notification.insertMany(docs, { ordered: false }).catch((err) =>
+        logger.error(`❌ Batch Notification Insert Error: ${err.message}`),
+      );
     }
 
-    const response = await admin.messaging().sendEachForMulticast(message);
+    if (!isFirebaseReady()) return { delivered: false, successCount: 0 };
 
-    const failedTokens = [];
-    response.responses.forEach((res, idx) => {
-      if (!res.success && INVALID_TOKEN_ERRORS.includes(res.error?.code)) {
-        failedTokens.push(uniqueTokens[idx]);
+    const tokenToUserId = new Map();
+    for (const user of users) {
+      for (const token of getUniqueTokens(user)) {
+        tokenToUserId.set(token, user._id.toString());
       }
-    });
-
-    if (failedTokens.length > 0) {
-      await cleanupTokens(user._id, failedTokens);
     }
+
+    const allTokens = Array.from(tokenToUserId.keys());
+    if (allTokens.length === 0) return { delivered: false, successCount: 0 };
+
+    const invalidByUser = new Map();
+    let totalSuccess = 0;
+
+    for (let i = 0; i < allTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
+      const chunk = allTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+      const message = buildPersonalFcmMessage(chunk, title, body, data);
+      try {
+        const response = await admin.messaging().sendEachForMulticast(message);
+        totalSuccess += response.successCount || 0;
+        response.responses.forEach((res, idx) => {
+          if (!res.success && INVALID_TOKEN_ERRORS.includes(res.error?.code)) {
+            const badToken = chunk[idx];
+            const uid = tokenToUserId.get(badToken);
+            if (uid) {
+              if (!invalidByUser.has(uid)) invalidByUser.set(uid, []);
+              invalidByUser.get(uid).push(badToken);
+            }
+          }
+        });
+      } catch (sendErr) {
+        logger.warn(`Multicast chunk ${i} failed: ${sendErr.message}`);
+      }
+    }
+
+    if (invalidByUser.size > 0) {
+      await Promise.allSettled(
+        Array.from(invalidByUser.entries()).map(([uid, badTokens]) =>
+          cleanupTokens(uid, badTokens),
+        ),
+      );
+    }
+
+    return { delivered: totalSuccess > 0, successCount: totalSuccess };
   } catch (error) {
-    logger.error(`❌ Personal Notification Error: ${error.message}`);
+    logger.error(`❌ Batch User Notification Error: ${error.message}`);
+    return { delivered: false, successCount: 0 };
   }
+};
+
+const sendPersonalNotification = async (userId, title, body, data = {}) => {
+  if (!userId) return { delivered: false, successCount: 0 };
+  return sendToUsers([userId], title, body, data);
 };
 
 const notifyPeersOfNewUser = async (newUserProfile) => {
@@ -274,43 +355,26 @@ const notifyPeersOfNewUser = async (newUserProfile) => {
 
     if (peers.length === 0) return;
 
-    const peerIds = peers.map((p) => p.userId);
-    const verifiedPeers = await UserAuth.find({
-      _id: { $in: peerIds },
-      isVerified: true,
-    })
-      .select("_id")
-      .lean();
-
-    if (verifiedPeers.length === 0) return;
-
+    const peerIds = peers.map((p) => p.userId.toString());
     const safeName = (fullName || "A classmate").trim();
     const newUserIdStr = userId.toString();
-    const BATCH_SIZE = 25;
 
-    for (let i = 0; i < verifiedPeers.length; i += BATCH_SIZE) {
-      const batch = verifiedPeers.slice(i, i + BATCH_SIZE);
-      await Promise.allSettled(
-        batch.map((peer) =>
-          sendPersonalNotification(
-            peer._id.toString(),
-            "Classmate Alert! 🎓",
-            `${safeName} from your Class of ${yearOfAttendance} just joined!`,
-            {
-              type: "new_alumni",
-              route: "alumni_detail",
-              id: newUserIdStr,
-              senderId: newUserIdStr,
-              profilePicture: profilePicture || "",
-              fullName: safeName,
-            },
-          ),
-        ),
-      );
-    }
+    await sendToUsers(
+      peerIds,
+      "Classmate Alert! 🎓",
+      `${safeName} from your Class of ${yearOfAttendance} just joined!`,
+      {
+        type: "new_alumni",
+        route: "alumni_detail",
+        id: newUserIdStr,
+        senderId: newUserIdStr,
+        profilePicture: profilePicture || "",
+        fullName: safeName,
+      },
+    );
 
     logger.info(
-      `📢 Notified ${verifiedPeers.length} verified classmates about new user ${safeName}`,
+      `📢 Notified verified classmates (${peerIds.length} candidates) about new user ${safeName}`,
     );
   } catch (err) {
     logger.error(`❌ Error notifying peers: ${err.message}`);
@@ -320,5 +384,6 @@ const notifyPeersOfNewUser = async (newUserProfile) => {
 module.exports = {
   sendBroadcastNotification,
   sendPersonalNotification,
+  sendToUsers,
   notifyPeersOfNewUser,
 };

@@ -85,7 +85,10 @@ router.post("/decline", verify, async (req, res) => {
     const safeChannel =
       typeof channelName === "string" ? channelName.trim() : "";
 
-    const filter = { receiver: userId, status: "initiated" };
+    const filter = {
+      receiver: userId,
+      status: { $in: ["initiated", "ringing"] },
+    };
     if (safeChannel) {
       filter.channelName = safeChannel;
     } else if (
@@ -112,7 +115,9 @@ router.post("/decline", verify, async (req, res) => {
     const callerId = updatedLog.caller.toString();
     const resolvedChannel = updatedLog.channelName;
     const declineReason =
-      typeof reason === "string" && reason.trim() ? reason.trim() : "declined";
+      typeof reason === "string" && reason.trim()
+        ? reason.trim().slice(0, 32)
+        : "declined";
 
     cancelCallTimersForChannel(resolvedChannel);
 

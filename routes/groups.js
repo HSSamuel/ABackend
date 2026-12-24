@@ -7,7 +7,10 @@ const UserProfile = require("../models/UserProfile");
 const Conversation = require("../models/Conversation");
 const AppError = require("../utils/AppError");
 const verifyToken = require("./verifyToken");
-const { sendPersonalNotification } = require("../utils/notificationHandler");
+const {
+  sendPersonalNotification,
+  sendToUsers,
+} = require("../utils/notificationHandler");
 
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
@@ -515,18 +518,24 @@ router.put(
       }
       await group.save();
 
-      await Conversation.updateOne(
+      const groupConv = await Conversation.findOneAndUpdate(
         { groupId: req.params.groupId },
         { $pull: { participants: targetUserId } },
-      );
+        { new: true },
+      )
+        .select("_id")
+        .lean();
 
       if (req.io) {
         req.io.to(targetStr).emit("removed_from_group", {
           groupId: req.params.groupId,
           groupName: group.name,
         });
-        // Immediately evict removed user's sockets from live group broadcasts
+        // Immediately evict removed user's sockets from both group and conversation rooms
         req.io.in(targetStr).socketsLeave(req.params.groupId.toString());
+        if (groupConv?._id) {
+          req.io.in(targetStr).socketsLeave(groupConv._id.toString());
+        }
       }
 
       sendPersonalNotification(
@@ -621,15 +630,11 @@ router.post(
       (id) => id.toString() !== req.user._id.toString(),
     );
 
-    Promise.allSettled(
-      membersToNotify.map((memberId) =>
-        sendPersonalNotification(
-          memberId.toString(),
-          `Notice: ${group.name}`,
-          title,
-          { route: "group_info", id: group._id.toString() },
-        ),
-      ),
+    sendToUsers(
+      membersToNotify,
+      `Notice: ${group.name}`,
+      title,
+      { route: "group_info", id: group._id.toString() },
     ).catch((e) => console.error("Notice notification failed", e));
 
     res.json({ success: true, message: "Notice posted successfully!" });

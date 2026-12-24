@@ -8,7 +8,11 @@ const errorHandler = (err, req, res, next) => {
     return next(err);
   }
 
-  let statusCode = err.statusCode || err.status || 500;
+  const rawCode = Number(err.statusCode ?? err.status);
+  let statusCode =
+    Number.isInteger(rawCode) && rawCode >= 400 && rawCode < 600
+      ? rawCode
+      : 500;
   let message = err.message || "Something went wrong.";
   let isOperational = Boolean(err.isOperational);
 

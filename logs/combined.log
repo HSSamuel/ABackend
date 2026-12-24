@@ -743,3 +743,26 @@
 {"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-23 16:52:36"}
 {"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-23 16:52:36"}
 {"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-23 16:53:12"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-24 04:05:40"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-24 04:05:40"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-24 04:05:40"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-24 04:05:44"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-24 04:05:46"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-24 04:05:51"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-24 04:05:52"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-24 04:07:57"}
+{"level":"warn","message":"⚠️ WARNING: JWT_SECRET or REFRESH_SECRET is shorter than 32 characters in production.","timestamp":"2026-12-24 04:09:56"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-24 04:09:56"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-24 04:09:56"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-24 04:09:57"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-24 04:09:58"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-24 04:10:04"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-24 04:10:05"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-24 04:11:25"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-24 04:12:08"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-24 04:12:08"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-24 04:12:10"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-24 04:12:11"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-24 04:12:16"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-24 04:12:16"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-24 04:12:28"}

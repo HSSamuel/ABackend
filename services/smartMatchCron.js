@@ -38,13 +38,18 @@ const runWeeklySmartMatch = () => {
             uidStr: p.userId.toString(),
             cleanProg: (p.programmeTitle || "").trim(),
             skillSet: new Set(
-              Array.isArray(p.skills) ? p.skills.filter(Boolean) : [],
+              Array.isArray(p.skills)
+                ? p.skills
+                    .map((s) => (typeof s === "string" ? s.trim().toLowerCase() : ""))
+                    .filter(Boolean)
+                : [],
             ),
           }));
 
-        // Pre-build inverted indexes so candidate lookup is fast
+        // Pre-build inverted indexes (including normalized skills) for near-linear candidate lookup
         const byYear = new Map();
         const byProg = new Map();
+        const bySkill = new Map();
         for (const p of verifiedProfiles) {
           if (p.yearOfAttendance) {
             if (!byYear.has(p.yearOfAttendance)) byYear.set(p.yearOfAttendance, []);
@@ -53,6 +58,10 @@ const runWeeklySmartMatch = () => {
           if (p.cleanProg) {
             if (!byProg.has(p.cleanProg)) byProg.set(p.cleanProg, []);
             byProg.get(p.cleanProg).push(p);
+          }
+          for (const skill of p.skillSet) {
+            if (!bySkill.has(skill)) bySkill.set(skill, []);
+            bySkill.get(skill).push(p);
           }
         }
 
@@ -71,8 +80,10 @@ const runWeeklySmartMatch = () => {
           if (user.cleanProg && byProg.has(user.cleanProg)) {
             byProg.get(user.cleanProg).forEach((c) => candidateSet.add(c));
           }
-          if (user.skillSet.size > 0 && candidateSet.size < 20) {
-            verifiedProfiles.forEach((c) => candidateSet.add(c));
+          for (const skill of user.skillSet) {
+            if (bySkill.has(skill)) {
+              bySkill.get(skill).forEach((c) => candidateSet.add(c));
+            }
           }
 
           let bestScore = 0;
@@ -133,7 +144,9 @@ const runWeeklySmartMatch = () => {
               ),
             ),
           );
-          pushCount += results.filter((r) => r.status === "fulfilled").length;
+          pushCount += results.filter(
+            (r) => r.status === "fulfilled" && r.value?.delivered,
+          ).length;
         }
 
         logger.info(

@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const Event = require("../models/Event");
 const Joi = require("joi");
 const AppError = require("../utils/AppError");
+const { sanitizeBody } = require("../utils/sanitize");
 const { sendBroadcastNotification } = require("../utils/notificationHandler");
 const verifyToken = require("./verifyToken");
 const { verifyEditor } = require("./verifyAdmin");
@@ -129,6 +130,7 @@ router.post(
   verifyToken,
   verifyEditor,
   parser.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     const { error, value } = eventSchema.validate(req.body);
     if (error) {
@@ -182,6 +184,7 @@ router.put(
   verifyToken,
   verifyEditor,
   parser.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       await cleanupEventUploads(req.files);
@@ -204,6 +207,15 @@ router.put(
         type: value.type,
       };
 
+      const isReplacingImages =
+        (req.files && req.files.length > 0) || Boolean(value.image);
+      let previousDoc = null;
+      if (isReplacingImages) {
+        previousDoc = await Event.findById(req.params.id)
+          .select("image images")
+          .lean();
+      }
+
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
@@ -221,6 +233,14 @@ router.put(
       if (!updatedEvent) {
         await cleanupEventUploads(req.files);
         return res.status(404).json({ message: "Event not found" });
+      }
+      if (previousDoc) {
+        const nextUrls = new Set(updateData.images || []);
+        const staleDoc = {
+          image: nextUrls.has(previousDoc.image) ? "" : previousDoc.image,
+          images: (previousDoc.images || []).filter((u) => !nextUrls.has(u)),
+        };
+        cleanupEventImageUrls(staleDoc).catch(() => {});
       }
       res.json(updatedEvent);
     } catch (err) {

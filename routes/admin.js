@@ -19,6 +19,7 @@ const Programme = require("../models/Programme");
 const UpdatePost = require("../models/UpdatePost");
 const Joi = require("joi");
 const AppError = require("../utils/AppError");
+const { sanitizeBody } = require("../utils/sanitize");
 const verifyToken = require("./verifyToken");
 const {
   verifyAdmin: checkAdmin,
@@ -176,7 +177,8 @@ router.get("/users", verifyAdmin, async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-    const search = (req.query.search || "").trim();
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
     const skip = (page - 1) * limit;
 
     const projectAndFormatStages = [
@@ -310,8 +312,13 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       return res.status(404).json({ message: "User not found." });
     }
 
-    await Promise.all([
-      UserProfile.findOneAndDelete({ userId }),
+    if (req.io) {
+      req.io.in(userId.toString()).disconnectSockets(true);
+    }
+
+    const [deletedProfile, userPosts] = await Promise.all([
+      UserProfile.findOneAndDelete({ userId }).lean(),
+      UpdatePost.find({ authorId: userId }).select("mediaUrl mediaUrls").lean(),
       UserSettings.findOneAndDelete({ userId }),
       Notification.deleteMany({ recipientId: userId }),
       Notification.updateMany(
@@ -329,7 +336,10 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       ),
       Conversation.updateMany(
         { participants: userId },
-        { $pull: { participants: userId } },
+        {
+          $pull: { participants: userId },
+          $unset: { [`lastReadBy.${userId}`]: "" },
+        },
       ),
       UpdatePost.deleteMany({ authorId: userId }),
       UpdatePost.updateMany(
@@ -344,6 +354,31 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
         { $pull: { votedUsers: userId } },
       ),
     ]);
+
+    // Best-effort Cloudinary cleanup for deleted user's profile avatar & update photos
+    const mediaUrlsToPurge = new Set();
+    if (deletedProfile?.profilePicture) {
+      mediaUrlsToPurge.add(deletedProfile.profilePicture);
+    }
+    for (const p of userPosts || []) {
+      if (p.mediaUrl) mediaUrlsToPurge.add(p.mediaUrl);
+      if (Array.isArray(p.mediaUrls)) {
+        p.mediaUrls.forEach((u) => mediaUrlsToPurge.add(u));
+      }
+    }
+    const purgeIds = [];
+    for (const url of mediaUrlsToPurge) {
+      if (typeof url !== "string") continue;
+      const m = url.match(
+        /\/((?:ascon_alumni_profiles|ascon_updates)\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+      );
+      if (m) purgeIds.push(decodeURIComponent(m[1]));
+    }
+    if (purgeIds.length > 0) {
+      Promise.allSettled(
+        purgeIds.map((pid) => cloudinary.uploader.destroy(pid)),
+      ).catch(() => {});
+    }
 
     res.json({
       message: "User and all associated records permanently deleted.",
@@ -477,6 +512,7 @@ router.post(
   "/events",
   verifyEditor,
   adminUpload.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     const { error, value } = eventSchema.validate(req.body);
     if (error) {
@@ -528,6 +564,7 @@ router.put(
   "/events/:id",
   verifyEditor,
   adminUpload.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       await cleanupUploadedFiles(req.files);
@@ -550,6 +587,15 @@ router.put(
         type: value.type,
       };
 
+      const isReplacingImages =
+        (req.files && req.files.length > 0) || Boolean(value.image);
+      let previousDoc = null;
+      if (isReplacingImages) {
+        previousDoc = await Event.findById(req.params.id)
+          .select("image images")
+          .lean();
+      }
+
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
@@ -566,6 +612,14 @@ router.put(
       if (!updatedEvent) {
         await cleanupUploadedFiles(req.files);
         return res.status(404).json({ message: "Event not found." });
+      }
+      if (previousDoc) {
+        const nextUrls = new Set(updateData.images || []);
+        const staleDoc = {
+          image: nextUrls.has(previousDoc.image) ? "" : previousDoc.image,
+          images: (previousDoc.images || []).filter((u) => !nextUrls.has(u)),
+        };
+        cleanupContentImageUrls(staleDoc).catch(() => {});
       }
       res.json({ message: "Event updated!", event: updatedEvent });
     } catch (err) {
@@ -599,7 +653,8 @@ router.get("/programmes", async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-    const search = (req.query.search || "").trim();
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
     let query = search
       ? { $or: [{ title: { $regex: escapeRegex(search), $options: "i" } }] }
       : {};
@@ -635,6 +690,7 @@ router.post(
   "/programmes",
   verifyEditor,
   adminUpload.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     const { error, value } = programmeSchema.validate(req.body);
     if (error) {
@@ -694,6 +750,7 @@ router.put(
   "/programmes/:id",
   verifyEditor,
   adminUpload.array("images", 5),
+  sanitizeBody,
   async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       await cleanupUploadedFiles(req.files);
@@ -715,6 +772,15 @@ router.put(
         ...(value.fee !== undefined ? { fee: value.fee } : {}),
       };
 
+      const isReplacingImages =
+        (req.files && req.files.length > 0) || Boolean(value.image);
+      let previousDoc = null;
+      if (isReplacingImages) {
+        previousDoc = await Programme.findById(req.params.id)
+          .select("image images")
+          .lean();
+      }
+
       if (req.files && req.files.length > 0) {
         updateData.images = req.files.map((file) => file.path);
         updateData.image = updateData.images[0];
@@ -731,6 +797,14 @@ router.put(
       if (!updatedProg) {
         await cleanupUploadedFiles(req.files);
         return res.status(404).json({ message: "Programme not found." });
+      }
+      if (previousDoc) {
+        const nextUrls = new Set(updateData.images || []);
+        const staleDoc = {
+          image: nextUrls.has(previousDoc.image) ? "" : previousDoc.image,
+          images: (previousDoc.images || []).filter((u) => !nextUrls.has(u)),
+        };
+        cleanupContentImageUrls(staleDoc).catch(() => {});
       }
       res.json({ message: "Programme updated!", programme: updatedProg });
     } catch (err) {

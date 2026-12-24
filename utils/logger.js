@@ -2,10 +2,15 @@ const winston = require("winston");
 const path = require("path");
 const fs = require("fs");
 
-// Ensure logs directory exists safely
+// Ensure logs directory exists safely (gracefully degrades to console-only on read-only FS)
 const logDir = path.join(__dirname, "../logs");
-if (!fs.existsSync(logDir)) {
-  fs.mkdirSync(logDir, { recursive: true });
+let canWriteLogFiles = true;
+try {
+  if (!fs.existsSync(logDir)) {
+    fs.mkdirSync(logDir, { recursive: true });
+  }
+} catch (_) {
+  canWriteLogFiles = false;
 }
 
 const uppercaseLevel = winston.format((info) => {
@@ -33,33 +38,53 @@ const logger = winston.createLogger({
     winston.format.json(),
   ),
   exceptionHandlers: [
-    new winston.transports.File({
-      filename: path.join(logDir, "exceptions.log"),
-      ...fileRotationOptions,
-    }),
+    ...(canWriteLogFiles
+      ? [
+          new winston.transports.File({
+            filename: path.join(logDir, "exceptions.log"),
+            ...fileRotationOptions,
+          }),
+        ]
+      : []),
     new winston.transports.Console({
-      format: winston.format.combine(winston.format.simple(), logFormat),
+      format: winston.format.combine(
+        winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss" }),
+        uppercaseLevel(),
+        logFormat,
+      ),
     }),
   ],
   rejectionHandlers: [
-    new winston.transports.File({
-      filename: path.join(logDir, "rejections.log"),
-      ...fileRotationOptions,
-    }),
+    ...(canWriteLogFiles
+      ? [
+          new winston.transports.File({
+            filename: path.join(logDir, "rejections.log"),
+            ...fileRotationOptions,
+          }),
+        ]
+      : []),
     new winston.transports.Console({
-      format: winston.format.combine(winston.format.simple(), logFormat),
+      format: winston.format.combine(
+        winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss" }),
+        uppercaseLevel(),
+        logFormat,
+      ),
     }),
   ],
   transports: [
-    new winston.transports.File({
-      filename: path.join(logDir, "error.log"),
-      level: "error",
-      ...fileRotationOptions,
-    }),
-    new winston.transports.File({
-      filename: path.join(logDir, "combined.log"),
-      ...fileRotationOptions,
-    }),
+    ...(canWriteLogFiles
+      ? [
+          new winston.transports.File({
+            filename: path.join(logDir, "error.log"),
+            level: "error",
+            ...fileRotationOptions,
+          }),
+          new winston.transports.File({
+            filename: path.join(logDir, "combined.log"),
+            ...fileRotationOptions,
+          }),
+        ]
+      : []),
     new winston.transports.Console({
       format: winston.format.combine(
         uppercaseLevel(),

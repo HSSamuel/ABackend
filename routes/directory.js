@@ -39,7 +39,7 @@ const attachMutualConnections = async (
     return alumniList.map((a) => ({ ...a, mutualConnections: [] }));
   }
 
-  const myPeers = await UserProfile.find({
+  const rawPeers = await UserProfile.find({
     userId: { $ne: currentUserId },
     $or: myOr,
   })
@@ -48,6 +48,18 @@ const attachMutualConnections = async (
     )
     .limit(500)
     .lean();
+
+  const verifiedAuths =
+    rawPeers.length > 0
+      ? await UserAuth.find({
+          _id: { $in: rawPeers.map((p) => p.userId) },
+          isVerified: true,
+        })
+          .select("_id")
+          .lean()
+      : [];
+  const verifiedSet = new Set(verifiedAuths.map((a) => a._id.toString()));
+  const myPeers = rawPeers.filter((p) => verifiedSet.has(p.userId.toString()));
 
   const peersByYear = new Map();
   const peersByProg = new Map();
@@ -366,19 +378,11 @@ router.get("/recommendations", verifyToken, async (req, res) => {
       },
       { $unwind: "$auth" },
       { $match: { "auth.isVerified": true } },
-      {
-        $lookup: {
-          from: "usersettings",
-          localField: "userId",
-          foreignField: "userId",
-          as: "settings",
-        },
-      },
-      { $unwind: "$settings" },
       { $limit: 10 },
       {
         $project: {
           _id: "$userId",
+          userId: 1,
           fullName: 1,
           profilePicture: 1,
           jobTitle: 1,
@@ -386,13 +390,10 @@ router.get("/recommendations", verifyToken, async (req, res) => {
           yearOfAttendance: 1,
           bio: 1,
           programmeTitle: 1,
-          phoneNumber: 1,
-          linkedin: 1,
+          customProgramme: 1,
           email: "$auth.email",
           isOnline: "$auth.isOnline",
           lastSeen: "$auth.lastSeen",
-          isOpenToMentorship: "$settings.isOpenToMentorship",
-          isPhoneVisible: "$settings.isPhoneVisible",
         },
       },
     ]);
@@ -424,6 +425,16 @@ router.get("/celebrations", verifyToken, async (req, res) => {
         },
       },
       {
+        $lookup: {
+          from: "userauths",
+          localField: "userId",
+          foreignField: "_id",
+          as: "auth",
+        },
+      },
+      { $unwind: "$auth" },
+      { $match: { "auth.isVerified": true } },
+      {
         $group: {
           _id: "$yearOfAttendance",
           count: { $sum: 1 },
@@ -435,7 +446,23 @@ router.get("/celebrations", verifyToken, async (req, res) => {
           year: "$_id",
           yearsAgo: { $subtract: [currentYear, "$_id"] },
           count: 1,
-          images: { $slice: ["$representativeImages", 3] },
+          images: {
+            $slice: [
+              {
+                $filter: {
+                  input: "$representativeImages",
+                  as: "img",
+                  cond: {
+                    $and: [
+                      { $ne: ["$$img", null] },
+                      { $ne: ["$$img", ""] },
+                    ],
+                  },
+                },
+              },
+              3,
+            ],
+          },
         },
       },
       { $sort: { year: -1 } },
