@@ -208,7 +208,6 @@ mongoose.connection.on("disconnected", () => {
   logger.warn("⚠️ MongoDB disconnected.");
 });
 
-mongoose.set("sanitizeFilter", true);
 logger.info("⏳ Attempting to connect to MongoDB...");
 
 let smartMatchTask = null;
