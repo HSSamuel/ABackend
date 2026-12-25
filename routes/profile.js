@@ -234,9 +234,7 @@ router.put("/update", verifyToken, (req, res) => {
 
       const [auth, currentSettings] = await Promise.all([
         UserAuth.findById(req.user._id)
-          .select(
-            "email isVerified isAdmin canEdit canCreatePolls isOnline lastSeen",
-          )
+          .select("email isVerified isAdmin canEdit isOnline lastSeen")
           .lean(),
         UserSettings.findOne({ userId: req.user._id }).lean(),
       ]);
@@ -264,7 +262,6 @@ router.put("/update", verifyToken, (req, res) => {
               isVerified: auth.isVerified,
               isAdmin: auth.isAdmin,
               canEdit: auth.canEdit,
-              canCreatePolls: auth.canCreatePolls,
               isOnline: auth.isOnline,
               lastSeen: auth.lastSeen,
             }
@@ -290,7 +287,7 @@ router.get("/me", verifyToken, async (req, res) => {
   try {
     const [auth, profile, settings] = await Promise.all([
       UserAuth.findById(req.user._id).select(
-        "email isVerified isAdmin canEdit canCreatePolls isOnline lastSeen",
+        "email isVerified isAdmin canEdit isOnline lastSeen",
       ),
       UserProfile.findOne({ userId: req.user._id }),
       UserSettings.findOne({ userId: req.user._id }),
@@ -315,7 +312,6 @@ router.get("/me", verifyToken, async (req, res) => {
       isVerified: auth.isVerified,
       isAdmin: auth.isAdmin,
       canEdit: auth.canEdit,
-      canCreatePolls: auth.canCreatePolls,
       isOnline: auth.isOnline,
       lastSeen: auth.lastSeen,
       profileCompletionPercent: completeness.percent,

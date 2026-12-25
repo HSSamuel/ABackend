@@ -29,7 +29,7 @@ module.exports = async function (req, res, next) {
 
   try {
     const user = await UserAuth.findById(verified._id)
-      .select("_id email isAdmin canEdit canCreatePolls isVerified tokenVersion")
+      .select("_id email isAdmin canEdit isVerified tokenVersion")
       .lean();
 
     if (!user) {
@@ -51,7 +51,6 @@ module.exports = async function (req, res, next) {
       email: user.email,
       isAdmin: Boolean(user.isAdmin),
       canEdit: Boolean(user.canEdit),
-      canCreatePolls: Boolean(user.canCreatePolls),
       isVerified: Boolean(user.isVerified),
     };
 

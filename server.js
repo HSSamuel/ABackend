@@ -182,11 +182,9 @@ app.use("/api/events", require("./routes/events"));
 app.use("/api/notifications", require("./routes/notifications"));
 app.use("/api/chat", require("./routes/chat"));
 app.use("/api/updates", require("./routes/updates"));
-app.use("/api/polls", require("./routes/polls"));
 app.use("/api/groups", require("./routes/groups"));
 app.use("/api/calls", require("./routes/callLogs"));
 app.use("/api/agora", require("./routes/agora"));
-app.use("/api/documents", require("./routes/documents"));
 app.use("/api/config", configRoutes);
 
 // JSON 404 handler for unmatched routes

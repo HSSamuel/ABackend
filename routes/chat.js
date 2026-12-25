@@ -6,7 +6,6 @@ const Message = require("../models/Message");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const Group = require("../models/Group");
-const Poll = require("../models/Poll");
 const verify = require("./verifyToken");
 
 const cloudinaryConfig = require("../config/cloudinary");
@@ -81,7 +80,7 @@ const upload = multer({
   },
 });
 
-const VALID_MESSAGE_TYPES = new Set(["text", "image", "audio", "file", "poll"]);
+const VALID_MESSAGE_TYPES = new Set(["text", "image", "audio", "file"]);
 
 const buildDmKey = (idA, idB) =>
   [idA.toString(), idB.toString()].sort().join("_");
@@ -110,7 +109,6 @@ const refreshConversationPreview = async (conversationId, fallbackTime) => {
     if (latestMsg.type === "image") newPreview = "📷 Image";
     else if (latestMsg.type === "audio") newPreview = "🎤 Voice Note";
     else if (latestMsg.type === "file") newPreview = "📎 Document";
-    else if (latestMsg.type === "poll") newPreview = "📊 Poll";
     else newPreview = latestMsg.text;
 
     newSender = latestMsg.sender;
@@ -723,7 +721,7 @@ router.post(
   sanitizeBody,
   async (req, res) => {
     try {
-      const { text, type, replyToId, pollId, conversationId, recipientId } =
+      const { text, type, replyToId, conversationId, recipientId } =
         req.body || {};
       const cleanText = typeof text === "string" ? text.trim() : "";
 
@@ -734,7 +732,7 @@ router.post(
         fileName = req.file.originalname;
       }
 
-      if (!cleanText && !fileUrl && !pollId) {
+      if (!cleanText && !fileUrl) {
         await cleanupChatUpload(req.file);
         return res
           .status(400)
@@ -864,26 +862,6 @@ router.post(
         safeReplyTo = replyToId;
       }
 
-      let safePollId = null;
-      if (pollId && pollId !== "null" && pollId !== "undefined") {
-        if (!mongoose.Types.ObjectId.isValid(pollId)) {
-          await cleanupChatUpload(req.file);
-          return res.status(400).json({ message: "Invalid pollId." });
-        }
-        const pollQuery =
-          conversation.isGroup && conversation.groupId
-            ? { _id: pollId, group: conversation.groupId }
-            : { _id: pollId, group: null };
-        const pollExists = await Poll.exists(pollQuery);
-        if (!pollExists) {
-          await cleanupChatUpload(req.file);
-          return res
-            .status(403)
-            .json({ message: "Poll not found for this conversation." });
-        }
-        safePollId = pollId;
-      }
-
       let safeType;
       if (req.file) {
         const mime = (req.file.mimetype || "").toLowerCase();
@@ -897,8 +875,6 @@ router.post(
         if (isStoredAsImage) safeType = "image";
         else if (isAudio) safeType = "audio";
         else safeType = "file";
-      } else if (safePollId) {
-        safeType = "poll";
       } else {
         const requestedType = VALID_MESSAGE_TYPES.has(type) ? type : "text";
         if (requestedType !== "text") {
@@ -917,7 +893,6 @@ router.post(
         fileUrl: fileUrl,
         fileName: fileName,
         replyTo: safeReplyTo,
-        pollId: safePollId,
         isRead: false,
       });
 
@@ -939,10 +914,9 @@ router.post(
       };
 
       let lastMessagePreview = cleanText;
-      if (safeType === "image") lastMessagePreview = "📷 Sent an image";
-      else if (safeType === "audio") lastMessagePreview = "🎤 Sent a voice note";
-      else if (safeType === "file") lastMessagePreview = "📎 Sent a document";
-      else if (safeType === "poll") lastMessagePreview = "📊 Created a poll";
+      if (safeType === "image") lastMessagePreview = "Sent an image";
+      else if (safeType === "audio") lastMessagePreview = "Sent a voice note";
+      else if (safeType === "file") lastMessagePreview = "Sent a document";
       else if (!lastMessagePreview && fileUrl) {
         lastMessagePreview = "📎 Sent an attachment";
       }

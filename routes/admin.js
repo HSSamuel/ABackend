@@ -11,8 +11,6 @@ const Group = require("../models/Group");
 const GroupFile = require("../models/GroupFile");
 const Conversation = require("../models/Conversation");
 const CallLog = require("../models/CallLog");
-const DocumentRequest = require("../models/DocumentRequest");
-const Poll = require("../models/Poll");
 
 const Event = require("../models/Event");
 const Programme = require("../models/Programme");
@@ -358,13 +356,8 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
         { $or: [{ likes: userId }, { "comments.userId": userId }] },
         { $pull: { likes: userId, comments: { userId } } },
       ),
-      DocumentRequest.deleteMany({ user: userId }),
       CallLog.deleteMany({ $or: [{ caller: userId }, { receiver: userId }] }),
       GroupFile.deleteMany({ uploader: userId }),
-      Poll.updateMany(
-        { votedUsers: userId },
-        { $pull: { votedUsers: userId } },
-      ),
     ]);
 
     // Best-effort Cloudinary cleanup across profiles, updates, chat files, and group docs
@@ -944,26 +937,6 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
     }
 
     res.json({ message: "ID Fixed Successfully!", alumniId: profile.alumniId });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
-router.put("/users/:id/toggle-poll-admin", verifyEditor, async (req, res) => {
-  try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: "Invalid user ID." });
-    }
-    const userAuth = await UserAuth.findById(req.params.id);
-    if (!userAuth) return res.status(404).json({ message: "User not found" });
-
-    userAuth.canCreatePolls = !userAuth.canCreatePolls;
-    await userAuth.save();
-
-    res.json({
-      message: `Poll Creator permission ${userAuth.canCreatePolls ? "GRANTED" : "REVOKED"}`,
-      canCreatePolls: userAuth.canCreatePolls,
-    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

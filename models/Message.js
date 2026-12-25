@@ -20,7 +20,7 @@ const messageSchema = new mongoose.Schema(
 
     type: {
       type: String,
-      enum: ["text", "image", "audio", "file", "poll"],
+      enum: ["text", "image", "audio", "file"],
       default: "text",
     },
 
@@ -33,12 +33,6 @@ const messageSchema = new mongoose.Schema(
     text: { type: String, default: "", maxlength: 5000 },
     fileUrl: { type: String, default: "" },
     fileName: { type: String, default: "" },
-
-    pollId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Poll",
-      default: null,
-    },
 
     replyTo: {
       type: mongoose.Schema.Types.ObjectId,
