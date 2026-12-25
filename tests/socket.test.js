@@ -122,13 +122,22 @@ describe("Socket.io Integration Tests", () => {
       ),
     });
 
-    CallLog.findOneAndUpdate.mockReturnValue({
-      lean: jest.fn().mockResolvedValue({
+    CallLog.exists.mockResolvedValue(null);
+
+    CallLog.findOneAndUpdate.mockImplementation((query, update) => {
+      const nextStatus = update?.$set?.status || update?.status || "ended";
+      const result = {
         ...mockActiveLog,
-        status: "ended",
-        duration: 12,
+        status: nextStatus,
+        duration: nextStatus === "ended" ? 12 : 0,
         createdAt: new Date(),
-      }),
+      };
+      return {
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue(result),
+        }),
+        lean: jest.fn().mockResolvedValue(result),
+      };
     });
   });
 
@@ -236,6 +245,58 @@ describe("Socket.io Integration Tests", () => {
         targetUserId: userB._id,
         channelName,
       });
+    });
+
+    test("Rejects initiate_call when channelName already exists", (done) => {
+      CallLog.exists.mockResolvedValueOnce({ _id: "existing_log_id" });
+
+      clientSocketA.emit(
+        "initiate_call",
+        {
+          targetUserId: userB._id,
+          channelName: "call_duplicate_123",
+          callerData: { isVideoCall: false, isGroupCall: false },
+        },
+        (ack) => {
+          try {
+            expect(ack).toEqual({
+              ok: false,
+              reason: "channel_already_used",
+            });
+            expect(CallLog.create).not.toHaveBeenCalled();
+            done();
+          } catch (error) {
+            done(error);
+          }
+        },
+      );
+    });
+
+    test("Blocks duplicate or unauthorized answer_call when atomic transition fails", (done) => {
+      CallLog.findOneAndUpdate.mockReturnValueOnce({
+        select: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue(null),
+        }),
+      });
+
+      let answered = false;
+      clientSocketA.on("call_answered", () => {
+        answered = true;
+      });
+
+      clientSocketB.emit("answer_call", {
+        targetUserId: userA._id,
+        channelName: "call_test_123",
+      });
+
+      setTimeout(() => {
+        try {
+          expect(answered).toBe(false);
+          done();
+        } catch (error) {
+          done(error);
+        }
+      }, 250);
     });
   });
 });

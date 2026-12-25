@@ -72,6 +72,44 @@ const { generateAlumniId } = require("../utils/idGenerator");
 
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const isSuperAdminEmail = (email) => {
+  if (!email || typeof email !== "string") return false;
+  const configured = (process.env.SUPER_ADMIN_EMAILS || "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return configured.includes(email.trim().toLowerCase());
+};
+
+const getActorEmail = async (req) => {
+  if (req.user?.email) return req.user.email;
+  const actor = await UserAuth.findById(req.user?._id).select("email").lean();
+  return actor?.email || "";
+};
+
+const upsertClassGroup = async (userId, year) => {
+  const classGroupName = `Class of ${year}`;
+  try {
+    return await Group.findOneAndUpdate(
+      { name: classGroupName, type: "Class" },
+      {
+        $addToSet: { members: userId },
+        $setOnInsert: { description: `Official group for the ${classGroupName}` },
+      },
+      { upsert: true, new: true },
+    );
+  } catch (err) {
+    if (err.code === 11000) {
+      return Group.findOneAndUpdate(
+        { name: classGroupName, type: "Class" },
+        { $addToSet: { members: userId } },
+        { new: true },
+      );
+    }
+    throw err;
+  }
+};
+
 // ==========================================
 // 🛡️ MIDDLEWARE (Live DB-backed via verifyToken)
 // ==========================================
@@ -294,55 +332,80 @@ router.get("/users", verifyAdmin, async (req, res) => {
 });
 
 router.delete("/users/:id", verifyEditor, async (req, res) => {
-  try {
-    const userId = req.params.id;
-    if (!mongoose.Types.ObjectId.isValid(userId)) {
-      return res.status(400).json({ message: "Invalid user ID." });
-    }
-    if (userId === req.user._id.toString()) {
-      return res
-        .status(400)
-        .json({ message: "You cannot delete your own admin account." });
-    }
+  const userId = req.params.id;
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    return res.status(400).json({ message: "Invalid user ID." });
+  }
+  if (userId === req.user._id.toString()) {
+    return res
+      .status(400)
+      .json({ message: "You cannot delete your own admin account." });
+  }
 
-    const deletedAuth = await UserAuth.findByIdAndDelete(userId);
-    if (!deletedAuth) {
+  let session;
+  try {
+    const [targetAuth, actorEmail] = await Promise.all([
+      UserAuth.findById(userId).select("email isAdmin canEdit").lean(),
+      getActorEmail(req),
+    ]);
+    if (!targetAuth) {
       return res.status(404).json({ message: "User not found." });
     }
-
-    if (req.io) {
-      req.io.in(userId.toString()).disconnectSockets(true);
+    if (isSuperAdminEmail(targetAuth.email)) {
+      return res
+        .status(403)
+        .json({ message: "Super-admin accounts cannot be deleted." });
+    }
+    if (targetAuth.isAdmin && !isSuperAdminEmail(actorEmail)) {
+      return res
+        .status(403)
+        .json({ message: "Only a super-admin can delete another admin account." });
     }
 
-    // Snapshot media URLs BEFORE deleting documents so Cloudinary cleanup never races with deleteMany
-    const [userProfileDoc, userPosts, userGroupFiles, userMediaMessages] =
-      await Promise.all([
-        UserProfile.findOne({ userId }).select("profilePicture").lean(),
-        UpdatePost.find({ authorId: userId })
-          .select("mediaUrl mediaUrls")
-          .lean(),
-        GroupFile.find({ uploader: userId }).select("fileUrl").lean(),
-        Message.find({ sender: userId, fileUrl: { $nin: [null, ""] } })
-          .select("fileUrl type")
-          .lean(),
-      ]);
+    // Snapshot media URLs & affected conversations BEFORE transaction deletes them
+    const [
+      userProfileDoc,
+      userPosts,
+      userGroupFiles,
+      userMediaMessages,
+      affectedConvs,
+    ] = await Promise.all([
+      UserProfile.findOne({ userId }).select("profilePicture").lean(),
+      UpdatePost.find({ authorId: userId }).select("mediaUrl mediaUrls").lean(),
+      GroupFile.find({ uploader: userId }).select("fileUrl").lean(),
+      Message.find({ sender: userId, fileUrl: { $nin: [null, ""] } })
+        .select("fileUrl type")
+        .lean(),
+      Conversation.find({
+        $or: [{ participants: userId }, { lastMessageSender: userId }],
+      })
+        .select("_id")
+        .lean(),
+    ]);
 
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    await UserAuth.findByIdAndDelete(userId, { session });
     await Promise.all([
-      UserProfile.findOneAndDelete({ userId }),
-      UserSettings.findOneAndDelete({ userId }),
-      Notification.deleteMany({ recipientId: userId }),
+      UserProfile.findOneAndDelete({ userId }, { session }),
+      UserSettings.findOneAndDelete({ userId }, { session }),
+      Notification.deleteMany({ recipientId: userId }, { session }),
       Notification.updateMany(
         { $or: [{ readBy: userId }, { deletedBy: userId }] },
         { $pull: { readBy: userId, deletedBy: userId } },
+        { session },
       ),
-      Message.deleteMany({ sender: userId }),
+      Message.deleteMany({ sender: userId }, { session }),
       Message.updateMany(
         { "reactions.userId": userId.toString() },
         { $pull: { reactions: { userId: userId.toString() } } },
+        { session },
       ),
       Group.updateMany(
         { $or: [{ members: userId }, { admins: userId }] },
         { $pull: { members: userId, admins: userId } },
+        { session },
       ),
       Conversation.updateMany(
         { participants: userId },
@@ -350,17 +413,63 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
           $pull: { participants: userId },
           $unset: { [`lastReadBy.${userId}`]: "" },
         },
+        { session },
       ),
-      UpdatePost.deleteMany({ authorId: userId }),
+      UpdatePost.deleteMany({ authorId: userId }, { session }),
       UpdatePost.updateMany(
         { $or: [{ likes: userId }, { "comments.userId": userId }] },
         { $pull: { likes: userId, comments: { userId } } },
+        { session },
       ),
-      CallLog.deleteMany({ $or: [{ caller: userId }, { receiver: userId }] }),
-      GroupFile.deleteMany({ uploader: userId }),
+      CallLog.deleteMany(
+        { $or: [{ caller: userId }, { receiver: userId }] },
+        { session },
+      ),
+      GroupFile.deleteMany({ uploader: userId }, { session }),
     ]);
 
-    // Best-effort Cloudinary cleanup across profiles, updates, chat files, and group docs
+    // Refresh lastMessage previews for conversations affected by purged messages
+    for (const conv of affectedConvs || []) {
+      const latestMsg = await Message.findOne({
+        conversationId: conv._id.toString(),
+      })
+        .sort({ createdAt: -1 })
+        .select("text type sender createdAt")
+        .session(session)
+        .lean();
+
+      const preview = !latestMsg
+        ? ""
+        : latestMsg.type === "image"
+          ? "📷 Image"
+          : latestMsg.type === "audio"
+            ? "🎤 Voice Note"
+            : latestMsg.type === "file"
+              ? "📎 Document"
+              : latestMsg.text || "";
+
+      await Conversation.updateOne(
+        { _id: conv._id },
+        {
+          $set: {
+            lastMessage: preview,
+            lastMessageSender: latestMsg ? latestMsg.sender : null,
+            ...(latestMsg ? { lastMessageAt: latestMsg.createdAt } : {}),
+          },
+        },
+        { session },
+      );
+    }
+
+    await session.commitTransaction();
+    session.endSession();
+    session = null;
+
+    if (req.io) {
+      req.io.in(userId.toString()).disconnectSockets(true);
+    }
+
+    // Best-effort Cloudinary cleanup after transaction commits
     const purgeTasks = [];
     const imageUrlsToPurge = new Set();
     if (userProfileDoc?.profilePicture) {
@@ -415,7 +524,14 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       message: "User and all associated records permanently deleted.",
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    if (session) {
+      try {
+        await session.abortTransaction();
+      } catch (_) {}
+      session.endSession();
+    }
+    console.error("Admin User Delete Error:", err);
+    res.status(500).json({ message: "Failed to delete user." });
   }
 });
 
@@ -430,8 +546,22 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
         .json({ message: "You cannot modify your own edit permissions." });
     }
 
-    const userAuth = await UserAuth.findById(req.params.id);
+    const [userAuth, actorEmail] = await Promise.all([
+      UserAuth.findById(req.params.id),
+      getActorEmail(req),
+    ]);
     if (!userAuth) return res.status(404).json({ message: "User not found." });
+
+    if (isSuperAdminEmail(userAuth.email)) {
+      return res
+        .status(403)
+        .json({ message: "Super-admin permissions cannot be modified." });
+    }
+    if (userAuth.canEdit && !isSuperAdminEmail(actorEmail)) {
+      return res.status(403).json({
+        message: "Only a super-admin can revoke another editor's permissions.",
+      });
+    }
 
     if (!userAuth.isAdmin && !userAuth.canEdit) {
       return res
@@ -445,7 +575,8 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
       message: `Edit permission ${userAuth.canEdit ? "GRANTED" : "REVOKED"}`,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Toggle Edit Error:", err);
+    res.status(500).json({ message: "Failed to update edit permission." });
   }
 });
 
@@ -460,8 +591,22 @@ router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
         .json({ message: "You cannot revoke your own admin access." });
     }
 
-    const userAuth = await UserAuth.findById(req.params.id);
+    const [userAuth, actorEmail] = await Promise.all([
+      UserAuth.findById(req.params.id),
+      getActorEmail(req),
+    ]);
     if (!userAuth) return res.status(404).json({ message: "User not found." });
+
+    if (isSuperAdminEmail(userAuth.email)) {
+      return res
+        .status(403)
+        .json({ message: "Super-admin access cannot be revoked." });
+    }
+    if (userAuth.isAdmin && !isSuperAdminEmail(actorEmail)) {
+      return res.status(403).json({
+        message: "Only a super-admin can revoke another admin's access.",
+      });
+    }
 
     userAuth.isAdmin = !userAuth.isAdmin;
     if (!userAuth.isAdmin) userAuth.canEdit = false;
@@ -470,7 +615,8 @@ router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
       message: `Admin Access ${userAuth.isAdmin ? "GRANTED" : "REVOKED"}`,
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("Toggle Admin Error:", err);
+    res.status(500).json({ message: "Failed to update admin access." });
   }
 });
 
@@ -501,17 +647,7 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
     await Promise.all([userAuth.save(), userProfile.save()]);
 
     if (userProfile.yearOfAttendance) {
-      const classGroupName = `Class of ${userProfile.yearOfAttendance}`;
-      Group.findOneAndUpdate(
-        { name: classGroupName, type: "Class" },
-        {
-          $addToSet: { members: userAuth._id },
-          $setOnInsert: {
-            description: `Official group for the ${classGroupName}`,
-          },
-        },
-        { upsert: true, new: true },
-      )
+      upsertClassGroup(userAuth._id, userProfile.yearOfAttendance)
         .then((grp) => {
           if (grp) {
             return Conversation.updateOne(
@@ -913,15 +1049,7 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
           }
         }
       }
-      const newGroupName = `Class of ${parsedYear}`;
-      const newGroup = await Group.findOneAndUpdate(
-        { name: newGroupName, type: "Class" },
-        {
-          $addToSet: { members: req.params.id },
-          $setOnInsert: { description: `Official group for the ${newGroupName}` },
-        },
-        { upsert: true, new: true },
-      );
+      const newGroup = await upsertClassGroup(req.params.id, parsedYear);
       if (newGroup) {
         await Conversation.updateOne(
           { groupId: newGroup._id },

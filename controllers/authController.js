@@ -3,6 +3,7 @@ const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const UserSettings = require("../models/UserSettings");
 const Group = require("../models/Group");
+const Conversation = require("../models/Conversation");
 
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -242,14 +243,37 @@ exports.register = asyncHandler(async (req, res) => {
     session.endSession();
 
     const newGroupName = `Class of ${yearOfAttendance}`;
-    Group.findOneAndUpdate(
-      { name: newGroupName, type: "Class" },
-      {
-        $addToSet: { members: savedAuth._id },
-        $setOnInsert: { description: `Official group for the ${newGroupName}` },
-      },
-      { upsert: true, new: true },
-    ).catch((e) => console.error("Group Sync Error:", e));
+    (async () => {
+      let grp;
+      try {
+        grp = await Group.findOneAndUpdate(
+          { name: newGroupName, type: "Class" },
+          {
+            $addToSet: { members: savedAuth._id },
+            $setOnInsert: {
+              description: `Official group for the ${newGroupName}`,
+            },
+          },
+          { upsert: true, new: true },
+        );
+      } catch (groupErr) {
+        if (groupErr.code === 11000) {
+          grp = await Group.findOneAndUpdate(
+            { name: newGroupName, type: "Class" },
+            { $addToSet: { members: savedAuth._id } },
+            { new: true },
+          );
+        } else {
+          throw groupErr;
+        }
+      }
+      if (grp) {
+        await Conversation.updateOne(
+          { groupId: grp._id },
+          { $addToSet: { participants: savedAuth._id } },
+        );
+      }
+    })().catch((e) => console.error("Group Sync Error:", e));
 
     if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
 
@@ -599,7 +623,6 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       email: userAuth.email,
       isAdmin: Boolean(userAuth.isAdmin),
       canEdit: Boolean(userAuth.canEdit),
-      canCreatePolls: Boolean(userAuth.canCreatePolls),
       profilePicture: userProfile?.profilePicture || "",
       hasSeenWelcome: Boolean(userSettings?.hasSeenWelcome),
       alumniId: userProfile?.alumniId || null,
@@ -765,6 +788,14 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   }
 
   const hashedToken = hashToken(token);
+  const hasValidToken = await UserAuth.exists({
+    resetPasswordToken: hashedToken,
+    resetPasswordExpires: { $gt: Date.now() },
+  });
+  if (!hasValidToken) {
+    throw new AppError("Invalid or expired token.", 400);
+  }
+
   const salt = await bcrypt.genSalt(10);
   const hashedPassword = await bcrypt.hash(newPassword, salt);
 

@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const { RtcTokenBuilder, RtcRole } = require("agora-access-token");
 const CallLog = require("../models/CallLog");
@@ -6,6 +7,13 @@ const logger = require("../utils/logger");
 
 const CHANNEL_REGEX = /^call_[a-zA-Z0-9_-]{4,58}$/;
 const MAX_CALL_DURATION_SECS = 2700; // 45 minutes hard cap
+
+const deriveAgoraUid = (userId) => {
+  const hash = crypto.createHash("sha256").update(String(userId)).digest();
+  // Positive 31-bit integer (1 .. 2147483647) compatible with all Agora SDKs
+  const val = hash.readUInt32BE(0) & 0x7fffffff;
+  return val === 0 ? 1 : val;
+};
 
 const groupCallSessionSchema = new mongoose.Schema({
   channelName: { type: String, required: true, unique: true },
@@ -124,8 +132,17 @@ exports.generateToken = async (req, res) => {
         }
       }
 
+      if (
+        !groupSession ||
+        groupSession.groupId?.toString() !== groupId.toString()
+      ) {
+        return res
+          .status(403)
+          .json({ error: "Channel does not belong to this group." });
+      }
+
       const anchorTime = new Date(
-        groupSession?.startedAt || groupSession?.createdAt || Date.now(),
+        groupSession.startedAt || groupSession.createdAt || Date.now(),
       ).getTime();
       const elapsedSecs = Math.max(
         0,
@@ -138,11 +155,16 @@ exports.generateToken = async (req, res) => {
           .status(403)
           .json({ error: "Maximum call duration reached." });
       }
-    } else if (process.env.REQUIRE_CALL_LOG !== "false") {
+    } else {
       return res
         .status(404)
         .json({ error: "Active call session not found for this channel." });
     }
+
+    const serverUid = deriveAgoraUid(userId);
+    const useServerUid =
+      req.body?.bindUid === true || process.env.STRICT_AGORA_UID === "true";
+    const effectiveUid = useServerUid ? serverUid : parsedUid;
 
     const role = RtcRole.PUBLISHER;
     const currentTimestamp = Math.floor(Date.now() / 1000);
@@ -152,13 +174,15 @@ exports.generateToken = async (req, res) => {
       appId,
       appCertificate,
       safeChannel,
-      parsedUid,
+      effectiveUid,
       role,
       privilegeExpiredTs,
     );
 
     res.json({
       token,
+      uid: effectiveUid,
+      serverUid,
       channelName: safeChannel,
       maxDurationSecs: remainingDurationSecs,
     });

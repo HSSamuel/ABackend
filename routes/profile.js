@@ -108,12 +108,16 @@ router.put("/update", verifyToken, (req, res) => {
         body,
         "yearOfAttendance",
       );
-      let newYear = currentProfile.yearOfAttendance;
+      const existingYear = currentProfile.yearOfAttendance;
+      let newYear = existingYear;
       if (hasYearField) {
         const rawYear = body.yearOfAttendance;
-        if (!rawYear || rawYear === "null" || rawYear === "") {
-          newYear = currentProfile.yearOfAttendance || null;
-        } else {
+        if (
+          rawYear !== null &&
+          rawYear !== undefined &&
+          rawYear !== "null" &&
+          rawYear !== ""
+        ) {
           const parsed = Number(rawYear);
           const maxYear = new Date().getFullYear() + 1;
           if (!Number.isInteger(parsed) || parsed < 1973 || parsed > maxYear) {
@@ -122,11 +126,18 @@ router.put("/update", verifyToken, (req, res) => {
               message: `Year of attendance must be a whole number between 1973 and ${maxYear}.`,
             });
           }
+          if (existingYear && Number(existingYear) !== parsed) {
+            await cleanupAvatar(req.file);
+            return res.status(403).json({
+              message:
+                "Year of attendance cannot be changed once set. Contact an administrator if a correction is needed.",
+            });
+          }
           newYear = parsed;
         }
       }
 
-      // 1. Prepare Partial-Safe Update Payload (omit alumniId unless minted)
+      // 1. Prepare Partial-Safe Update Payload (yearOfAttendance is immutable once set)
       const profileUpdateData = {};
       if (body.fullName !== undefined)
         profileUpdateData.fullName = body.fullName;
@@ -135,7 +146,7 @@ router.put("/update", verifyToken, (req, res) => {
         profileUpdateData.jobTitle = body.jobTitle;
       if (body.organization !== undefined)
         profileUpdateData.organization = body.organization;
-      if (hasYearField && newYear != null)
+      if (!existingYear && hasYearField && newYear != null)
         profileUpdateData.yearOfAttendance = newYear;
       if (body.programmeTitle !== undefined)
         profileUpdateData.programmeTitle = body.programmeTitle;
@@ -179,38 +190,32 @@ router.put("/update", verifyToken, (req, res) => {
         }
       }
 
-      // 4. GROUP, CONVERSATION & LIVE SOCKET ROOM SYNC (only after profile update succeeded)
-      const oldYear = currentProfile.yearOfAttendance;
-      if (newYear && Number(newYear) !== Number(oldYear)) {
-        if (oldYear) {
-          const oldGroupName = `Class of ${oldYear}`;
-          const oldGroup = await Group.findOneAndUpdate(
-            { name: oldGroupName, type: "Class" },
-            { $pull: { members: req.user._id, admins: req.user._id } },
+      // 4. INITIAL CLASS GROUP, CONVERSATION & SOCKET ROOM SYNC (only when year is set for the first time)
+      if (!existingYear && newYear) {
+        const newGroupName = `Class of ${newYear}`;
+        let newGroup;
+        try {
+          newGroup = await Group.findOneAndUpdate(
+            { name: newGroupName, type: "Class" },
+            {
+              $addToSet: { members: req.user._id },
+              $setOnInsert: {
+                description: `Official group for the ${newGroupName}`,
+              },
+            },
+            { upsert: true, new: true },
           );
-          if (oldGroup) {
-            await Conversation.updateOne(
-              { groupId: oldGroup._id },
-              { $pull: { participants: req.user._id } },
+        } catch (groupErr) {
+          if (groupErr.code === 11000) {
+            newGroup = await Group.findOneAndUpdate(
+              { name: newGroupName, type: "Class" },
+              { $addToSet: { members: req.user._id } },
+              { new: true },
             );
-            if (req.io) {
-              req.io
-                .in(req.user._id.toString())
-                .socketsLeave(oldGroup._id.toString());
-            }
+          } else {
+            throw groupErr;
           }
         }
-        const newGroupName = `Class of ${newYear}`;
-        const newGroup = await Group.findOneAndUpdate(
-          { name: newGroupName, type: "Class" },
-          {
-            $addToSet: { members: req.user._id },
-            $setOnInsert: {
-              description: `Official group for the ${newGroupName}`,
-            },
-          },
-          { upsert: true, new: true },
-        );
         if (newGroup) {
           await Conversation.updateOne(
             { groupId: newGroup._id },
@@ -272,10 +277,14 @@ router.put("/update", verifyToken, (req, res) => {
     } catch (dbError) {
       await cleanupAvatar(req.file);
       console.error("❌ DATABASE ERROR:", dbError);
-      const status = dbError.name === "ValidationError" ? 400 : 500;
-      res
-        .status(status)
-        .json({ message: dbError.message || "Database Error" });
+      const status =
+        dbError.statusCode || (dbError.name === "ValidationError" ? 400 : 500);
+      res.status(status).json({
+        message:
+          status < 500
+            ? dbError.message || "Invalid profile data."
+            : "Failed to update profile. Please try again.",
+      });
     }
   });
 });

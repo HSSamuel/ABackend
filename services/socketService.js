@@ -52,7 +52,6 @@ const cancelCallTimersForChannel = (channelName) => {
 };
 const CHANNEL_REGEX = /^call_[a-zA-Z0-9_-]{4,58}$/;
 const GROUP_CHANNEL_REGEX = /^call_grp_([0-9a-fA-F]{24})_[a-zA-Z0-9_-]{1,25}$/;
-const isStrictCallAuth = () => process.env.REQUIRE_CALL_LOG !== "false";
 
 const getSocketCount = async (userId) => {
   try {
@@ -249,7 +248,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               );
               return safeAck({ ok: false });
             }
-          } else if (isStrictCallAuth()) {
+          } else {
             logger.warn(
               `🚫 Blocked join to unknown call channel (${roomId}) by user ${userId}`,
             );
@@ -670,7 +669,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           ? String(safeCallerData.groupId).trim()
           : null;
 
-        if (isGroupCall && (rawGroupId || isStrictCallAuth())) {
+        if (isGroupCall) {
           if (
             !rawGroupId ||
             !mongoose.Types.ObjectId.isValid(rawGroupId) ||
@@ -689,12 +688,17 @@ const initializeSocket = async (server, allowedOrigins = []) => {
             );
             return safeAck({ ok: false, reason: "unauthorized_group" });
           }
+        } else if (GROUP_CHANNEL_REGEX.test(safeChannel)) {
+          return safeAck({ ok: false, reason: "invalid_channel" });
         }
 
         let isTargetBusy = false;
         let mutualChannel = null;
 
         for (const [, callData] of activeCallTimers.entries()) {
+          if (!isGroupCall && callData.channelName === safeChannel) {
+            return safeAck({ ok: false, reason: "channel_already_used" });
+          }
           if (
             callData.caller === targetUserId ||
             callData.receiver === targetUserId
@@ -760,6 +764,13 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           }
 
           if (!isGroupCall) {
+            const channelExists = await CallLog.exists({
+              channelName: safeChannel,
+            });
+            if (channelExists) {
+              return safeAck({ ok: false, reason: "channel_already_used" });
+            }
+
             await CallLog.create({
               caller: userId,
               receiver: targetUserId,
@@ -914,25 +925,15 @@ const initializeSocket = async (server, allowedOrigins = []) => {
       if (!channelName || typeof channelName !== "string") return;
       const safeChannel = channelName.trim();
       if (!CHANNEL_REGEX.test(safeChannel)) return;
+
+      const groupMatch = GROUP_CHANNEL_REGEX.exec(safeChannel);
+      const isGroupChannel = Boolean(groupMatch);
+      const callKey = `${safeChannel}_${userId}`;
+      const existingEntry = activeCallTimers.get(callKey);
       let resolvedCallerId = targetUserId;
 
       try {
-        const existingLog = await CallLog.findOne({ channelName: safeChannel })
-          .sort({ createdAt: -1 })
-          .select("caller receiver status");
-
-        if (existingLog) {
-          // Only the intended receiver can answer a 1-on-1 call
-          if (existingLog.receiver.toString() !== userId) return;
-          if (["ended", "missed", "declined"].includes(existingLog.status)) {
-            return;
-          }
-
-          resolvedCallerId = existingLog.caller.toString();
-          existingLog.status = "ongoing";
-          existingLog.startTime = new Date();
-          await existingLog.save();
-        } else {
+        if (isGroupChannel) {
           if (
             !resolvedCallerId ||
             !mongoose.Types.ObjectId.isValid(resolvedCallerId) ||
@@ -940,13 +941,28 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           ) {
             return;
           }
-          const groupMatch = GROUP_CHANNEL_REGEX.exec(safeChannel);
-          if (groupMatch) {
-            const inGroup = await isGroupMember(groupMatch[1], userId);
-            if (!inGroup) return;
-          } else if (isStrictCallAuth()) {
-            return;
-          }
+          // Ignore duplicate answer_call on an already-answered group invite
+          if (existingEntry?.answered) return;
+          const inGroup = await isGroupMember(groupMatch[1], userId);
+          if (!inGroup) return;
+        } else {
+          // Atomically transition 1-on-1 call from initiated/ringing -> ongoing only once
+          const updatedLog = await CallLog.findOneAndUpdate(
+            {
+              channelName: safeChannel,
+              receiver: userId,
+              status: { $in: ["initiated", "ringing"] },
+            },
+            {
+              $set: { status: "ongoing", startTime: new Date() },
+            },
+            { new: true },
+          )
+            .select("caller receiver status")
+            .lean();
+
+          if (!updatedLog) return;
+          resolvedCallerId = updatedLog.caller.toString();
         }
       } catch (error) {
         logger.error("Error answering CallLog:", error);
@@ -959,9 +975,6 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           .emit("call_answered", { channelName: safeChannel });
       }
 
-      const isGroupChannel = GROUP_CHANNEL_REGEX.test(safeChannel);
-      const callKey = `${safeChannel}_${userId}`;
-      const existingEntry = activeCallTimers.get(callKey);
       clearCallTimers(existingEntry);
 
       const heartbeatTimer = setTimeout(() => {
@@ -997,6 +1010,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         receiver: userId,
         channelName: safeChannel,
         isGroupCall: isGroupChannel,
+        answered: true,
       });
     });
 
