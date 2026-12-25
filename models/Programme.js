@@ -9,22 +9,25 @@ const programmeSchema = new mongoose.Schema({
   // ❌ REMOVED: code field
   description: {
     type: String,
-    required: true,
+    required: false,
+    default: "",
   },
   location: {
     type: String,
-    required: true,
+    required: false,
+    default: "",
     trim: true,
   },
   duration: {
     type: String,
-    required: true,
+    required: false,
+    default: "",
     trim: true,
   },
   fee: {
     type: String,
     required: false,
-    default: "Free",
+    default: "",
     trim: true,
   },
   image: {

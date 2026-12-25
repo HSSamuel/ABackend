@@ -141,9 +141,9 @@ const cleanupContentImageUrls = async (doc) => {
 };
 
 const eventSchema = Joi.object({
-  title: Joi.string().trim().min(5).max(200).required(),
-  description: Joi.string().trim().min(10).max(5000).required(),
-  date: Joi.date().optional(),
+  title: Joi.string().trim().min(3).max(200).required(),
+  description: Joi.string().trim().max(5000).optional().allow(""),
+  date: Joi.date().optional().allow("", null),
   time: Joi.string().trim().max(100).optional().allow(""),
   location: Joi.string().trim().max(250).optional().allow(""),
   type: Joi.string()
@@ -170,9 +170,9 @@ const eventSchema = Joi.object({
 
 const programmeSchema = Joi.object({
   title: Joi.string().trim().min(3).max(200).required(),
-  description: Joi.string().trim().min(5).max(5000).required(),
-  location: Joi.string().trim().max(250).required(),
-  duration: Joi.string().trim().max(120).required(),
+  description: Joi.string().trim().max(5000).optional().allow(""),
+  location: Joi.string().trim().max(250).optional().allow(""),
+  duration: Joi.string().trim().max(120).optional().allow(""),
   fee: Joi.string().trim().max(120).optional().allow(""),
   image: Joi.string()
     .trim()
@@ -697,23 +697,37 @@ router.post(
         imageUrls = [image];
       }
 
+      const cleanDesc = (description || "").trim();
+      if (!cleanDesc && imageUrls.length === 0) {
+        await cleanupUploadedFiles(req.files);
+        return res.status(400).json({
+          message: "Please add a description or attach at least one image.",
+        });
+      }
+
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
 
       const newEvent = new Event({
         title,
-        description,
+        description: cleanDesc,
         date: date ? new Date(date) : new Date(),
-        time,
+        time: time || "",
         type: type || "News",
         image: mainImage,
         images: imageUrls,
-        location,
+        location: location || "",
       });
       await newEvent.save();
 
+      const notifBody = cleanDesc
+        ? cleanDesc.length > 60
+          ? `${cleanDesc.substring(0, 60)}...`
+          : cleanDesc
+        : "Tap to view details.";
+
       sendBroadcastNotification(
         title,
-        `${description.substring(0, 60)}...`,
+        notifBody,
         { route: "event_detail", id: newEvent._id.toString(), type: "event" },
         mainImage,
       ).catch((e) => console.error("Event broadcast failed:", e));
@@ -881,22 +895,36 @@ router.post(
         imageUrls = [image];
       }
 
+      const cleanDesc = (description || "").trim();
+      if (!cleanDesc && imageUrls.length === 0) {
+        await cleanupUploadedFiles(req.files);
+        return res.status(400).json({
+          message: "Please add a description or attach at least one flyer/image.",
+        });
+      }
+
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
 
       const newProg = new Programme({
         title,
-        description,
-        location,
-        duration,
-        fee,
+        description: cleanDesc,
+        location: location || "",
+        duration: duration || "",
+        fee: fee || "",
         image: mainImage,
         images: imageUrls,
       });
       await newProg.save();
 
+      const notifBody = cleanDesc
+        ? cleanDesc.length > 60
+          ? `${cleanDesc.substring(0, 60)}...`
+          : cleanDesc
+        : "Tap to view programme details.";
+
       sendBroadcastNotification(
         title,
-        `${description.substring(0, 60)}...`,
+        notifBody,
         {
           route: "programme_detail",
           id: newProg._id.toString(),

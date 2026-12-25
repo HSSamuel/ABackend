@@ -72,9 +72,9 @@ const cleanupEventImageUrls = async (eventDoc) => {
 // 🛡️ VALIDATION SCHEMA
 // ==========================================
 const eventSchema = Joi.object({
-  title: Joi.string().trim().min(5).max(200).required(),
-  description: Joi.string().trim().min(10).max(5000).required(),
-  date: Joi.date().optional(),
+  title: Joi.string().trim().min(3).max(200).required(),
+  description: Joi.string().trim().max(5000).optional().allow(""),
+  date: Joi.date().optional().allow("", null),
   time: Joi.string().trim().max(100).optional().allow(""),
   location: Joi.string().trim().max(250).optional().allow(""),
   type: Joi.string()
@@ -146,24 +146,37 @@ router.post(
         imageUrls = [value.image];
       }
 
+      const cleanDesc = (value.description || "").trim();
+      if (!cleanDesc && imageUrls.length === 0) {
+        await cleanupEventUploads(req.files);
+        return res.status(400).json({
+          message: "Please add a description or attach at least one image.",
+        });
+      }
+
       const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
 
       const event = new Event({
         title: value.title,
-        description: value.description,
+        description: cleanDesc,
         date: value.date ? new Date(value.date) : new Date(),
-        time: value.time,
-        location: value.location,
+        time: value.time || "",
+        location: value.location || "",
         type: value.type,
         image: mainImage,
         images: imageUrls,
       });
 
       const savedEvent = await event.save();
+      const notifBody = cleanDesc
+        ? cleanDesc.length > 60
+          ? `${cleanDesc.substring(0, 60)}...`
+          : cleanDesc
+        : "Tap to view details.";
 
       sendBroadcastNotification(
         savedEvent.title,
-        `${savedEvent.description.substring(0, 50)}...`,
+        notifBody,
         { route: "event_detail", id: savedEvent._id.toString(), type: "event" },
         mainImage,
       ).catch((notifyErr) => console.error("Notification failed:", notifyErr));

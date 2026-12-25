@@ -8,22 +8,23 @@ const eventSchema = new mongoose.Schema({
   },
   description: {
     type: String,
-    required: true,
+    required: false,
+    default: "",
   },
   date: {
     type: Date,
     required: true,
+    default: Date.now,
   },
-  // ✅ NEW: Explicit Time Field
   time: {
-    type: String, 
+    type: String,
     trim: true,
-    default: "10:00 AM", // A sensible default if omitted
+    default: "",
   },
   location: {
     type: String,
     trim: true,
-    default: "ASCON Complex, Topo-Badagry",
+    default: "",
   },
   type: {
     type: String,
