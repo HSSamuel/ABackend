@@ -9,6 +9,7 @@ const commentSchema = new mongoose.Schema(
       required: true,
     },
     text: { type: String, required: true, maxlength: 500, trim: true },
+    isEdited: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

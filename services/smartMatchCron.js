@@ -33,18 +33,21 @@ const runWeeklySmartMatch = () => {
 
         const verifiedProfiles = allProfiles
           .filter((p) => p.userId && verifiedIdSet.has(p.userId.toString()))
-          .map((p) => ({
-            ...p,
-            uidStr: p.userId.toString(),
-            cleanProg: (p.programmeTitle || "").trim(),
-            skillSet: new Set(
+          .map((p) => {
+            const rawProg = (p.programmeTitle || "").trim().toLowerCase();
+            return {
+              ...p,
+              uidStr: p.userId.toString(),
+              cleanProg: rawProg && rawProg !== "other" ? rawProg : "",
+              skillSet: new Set(
               Array.isArray(p.skills)
                 ? p.skills
                     .map((s) => (typeof s === "string" ? s.trim().toLowerCase() : ""))
                     .filter(Boolean)
                 : [],
-            ),
-          }));
+              ),
+            };
+          });
 
         // Pre-build inverted indexes (including normalized skills) for near-linear candidate lookup
         const byYear = new Map();

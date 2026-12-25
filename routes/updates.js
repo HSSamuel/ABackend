@@ -446,23 +446,21 @@ router.post("/:id/comment", verifyToken, async (req, res) => {
       const commentPreview =
         cleanText.length > 50 ? cleanText.substring(0, 50) + "..." : cleanText;
 
-      try {
-        await sendPersonalNotification(
-          post.authorId.toString(),
-          "New Comment 💬",
-          `${commenterName} commented on your post: "${commentPreview}"`,
-          {
-            type: "post_comment",
-            postId: post._id.toString(),
-            commentId: commentId.toString(),
-          },
-        );
-      } catch (notifyError) {
+      sendPersonalNotification(
+        post.authorId.toString(),
+        "New Comment 💬",
+        `${commenterName} commented on your post: "${commentPreview}"`,
+        {
+          type: "post_comment",
+          postId: post._id.toString(),
+          commentId: commentId.toString(),
+        },
+      ).catch((notifyError) =>
         console.error(
           "Failed to send comment notification:",
           notifyError.message,
-        );
-      }
+        ),
+      );
     }
 
     res.status(201).json({
@@ -557,7 +555,13 @@ router.put("/:id/comments/:commentId", verifyToken, async (req, res) => {
 
     await UpdatePost.updateOne(
       { _id: id, "comments._id": commentId },
-      { $set: { "comments.$.text": cleanText } },
+      {
+        $set: {
+          "comments.$.text": cleanText,
+          "comments.$.isEdited": true,
+          "comments.$.updatedAt": new Date(),
+        },
+      },
     );
 
     res.json({ success: true, message: "Comment updated" });

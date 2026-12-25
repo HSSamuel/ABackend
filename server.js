@@ -25,6 +25,8 @@ const configRoutes = require("./routes/config");
 // 1. Initialize the App
 const app = express();
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 // ✅ FIX: Safely parse PROXY_DEPTH for Render/VPS reverse proxies, defaulting to 1
 const rawProxyDepth = process.env.PROXY_DEPTH?.trim();
@@ -45,6 +47,7 @@ app.use(helmet());
 app.use(
   morgan("combined", {
     skip: (req, res) => {
+      if (req.path === "/" || req.path === "/health") return true;
       const noisyRoutes = ["/favicon.ico", "/.well-known/"];
       return noisyRoutes.some((route) => req.url.includes(route));
     },
@@ -205,6 +208,7 @@ mongoose.connection.on("disconnected", () => {
   logger.warn("⚠️ MongoDB disconnected.");
 });
 
+mongoose.set("sanitizeFilter", true);
 logger.info("⏳ Attempting to connect to MongoDB...");
 
 let smartMatchTask = null;

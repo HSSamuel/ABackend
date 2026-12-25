@@ -270,7 +270,7 @@ router.post("/", verifyToken, async (req, res) => {
       );
       sendToUsers(
         membersToNotify,
-        `New Poll in ${targetGroup.name} 🗳️`,
+        `New Poll in ${targetGroup.name}`,
         poll.question,
         {
           route: "group_chat",
@@ -427,10 +427,10 @@ router.delete("/:id", verifyToken, async (req, res) => {
         let newSender = null;
         let newTime = conv.createdAt;
         if (latestMsg) {
-          if (latestMsg.type === "image") newPreview = "📷 Image";
-          else if (latestMsg.type === "audio") newPreview = "🎤 Voice Note";
-          else if (latestMsg.type === "file") newPreview = "📎 Document";
-          else if (latestMsg.type === "poll") newPreview = "📊 Poll";
+          if (latestMsg.type === "image") newPreview = "Image";
+          else if (latestMsg.type === "audio") newPreview = "Voice Note";
+          else if (latestMsg.type === "file") newPreview = "Document";
+          else if (latestMsg.type === "poll") newPreview = "Poll";
           else newPreview = latestMsg.text;
           newSender = latestMsg.sender;
           newTime = latestMsg.createdAt;

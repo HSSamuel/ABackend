@@ -5,6 +5,15 @@ const mongoose = require("mongoose");
 const { initializeSocket, closeSocket } = require("../services/socketService");
 
 // Mocks
+jest.mock("../config/firebase", () => ({
+  apps: [],
+  messaging: jest.fn(() => ({
+    sendEachForMulticast: jest.fn().mockResolvedValue({
+      failureCount: 0,
+      responses: [],
+    }),
+  })),
+}));
 jest.mock("../models/UserAuth");
 jest.mock("../models/UserProfile");
 jest.mock("../models/Group");
@@ -28,7 +37,7 @@ const CallLog = require("../models/CallLog");
 describe("Socket.io Integration Tests", () => {
   let server, clientSocketA, clientSocketB;
   let tokenA, tokenB;
-  const PORT = 5003;
+  let port;
   const TEST_SECRET = "test_secret_key_123";
 
   const userA = {
@@ -44,17 +53,20 @@ describe("Socket.io Integration Tests", () => {
     process.env.JWT_SECRET = TEST_SECRET;
     process.env.USE_REDIS = "false";
 
-    tokenA = jwt.sign({ _id: userA._id }, TEST_SECRET);
-    tokenB = jwt.sign({ _id: userB._id }, TEST_SECRET);
+    tokenA = jwt.sign({ _id: userA._id, tv: 0, type: "access" }, TEST_SECRET);
+    tokenB = jwt.sign({ _id: userB._id, tv: 0, type: "access" }, TEST_SECRET);
 
     server = createServer();
     await initializeSocket(server, []);
-    await new Promise((resolve) => server.listen(PORT, resolve));
+    await new Promise((resolve) => server.listen(0, resolve));
+    port = server.address().port;
   });
 
   afterAll(async () => {
     await closeSocket();
-    await new Promise((resolve) => server.close(resolve));
+    if (server.listening) {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   beforeEach(() => {
@@ -110,7 +122,7 @@ describe("Socket.io Integration Tests", () => {
       ),
     });
 
-    CallLog.findByIdAndUpdate.mockReturnValue({
+    CallLog.findOneAndUpdate.mockReturnValue({
       lean: jest.fn().mockResolvedValue({
         ...mockActiveLog,
         status: "ended",
@@ -127,7 +139,7 @@ describe("Socket.io Integration Tests", () => {
 
   const connectClient = (token) => {
     return new Promise((resolve, reject) => {
-      const client = new Client(`http://localhost:${PORT}`, {
+      const client = new Client(`http://localhost:${port}`, {
         auth: { token },
         transports: ["websocket"],
         forceNew: true,

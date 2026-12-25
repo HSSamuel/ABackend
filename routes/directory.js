@@ -24,6 +24,11 @@ const escapeRegex = (string) => {
 // =========================================================
 // ⚡ HELPER: BATCHED MUTUAL CONNECTIONS (1 indexed query vs N correlated $lookups)
 // =========================================================
+const isSpecificProgramme = (prog) => {
+  const clean = (prog || "").trim();
+  return clean.length > 0 && clean.toLowerCase() !== "other";
+};
+
 const attachMutualConnections = async (
   alumniList,
   currentUserId,
@@ -32,9 +37,10 @@ const attachMutualConnections = async (
 ) => {
   if (!Array.isArray(alumniList) || alumniList.length === 0) return alumniList;
 
+  const validProg = isSpecificProgramme(currentProg) ? currentProg.trim() : "";
   const myOr = [];
   if (currentYear > 0) myOr.push({ yearOfAttendance: currentYear });
-  if (currentProg) myOr.push({ programmeTitle: currentProg });
+  if (validProg) myOr.push({ programmeTitle: validProg });
   if (myOr.length === 0) {
     return alumniList.map((a) => ({ ...a, mutualConnections: [] }));
   }
@@ -82,7 +88,7 @@ const attachMutualConnections = async (
       peersByYear.get(peer.yearOfAttendance).push({ uidStr, summary });
     }
     const pProg = (peer.programmeTitle || "").trim();
-    if (pProg) {
+    if (isSpecificProgramme(pProg)) {
       if (!peersByProg.has(pProg)) {
         peersByProg.set(pProg, []);
       }
@@ -235,7 +241,8 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
       ? currentProfile.skills.filter(Boolean)
       : [];
     const currentYear = currentProfile.yearOfAttendance || -1;
-    const currentProg = (currentProfile.programmeTitle || "").trim();
+    const rawProg = (currentProfile.programmeTitle || "").trim();
+    const currentProg = isSpecificProgramme(rawProg) ? rawProg : "";
 
     const orFilters = [];
     if (currentYear > 0) orFilters.push({ yearOfAttendance: currentYear });
@@ -359,8 +366,8 @@ router.get("/recommendations", verifyToken, async (req, res) => {
     const { yearOfAttendance, programmeTitle } = currentProfile;
     const orConditions = [];
     if (yearOfAttendance) orConditions.push({ yearOfAttendance });
-    if (programmeTitle && programmeTitle.trim() !== "") {
-      orConditions.push({ programmeTitle });
+    if (isSpecificProgramme(programmeTitle)) {
+      orConditions.push({ programmeTitle: programmeTitle.trim() });
     }
 
     const recMatch = { userId: { $ne: currentUserId } };

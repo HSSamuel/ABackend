@@ -316,9 +316,21 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       req.io.in(userId.toString()).disconnectSockets(true);
     }
 
-    const [deletedProfile, userPosts] = await Promise.all([
-      UserProfile.findOneAndDelete({ userId }).lean(),
-      UpdatePost.find({ authorId: userId }).select("mediaUrl mediaUrls").lean(),
+    // Snapshot media URLs BEFORE deleting documents so Cloudinary cleanup never races with deleteMany
+    const [userProfileDoc, userPosts, userGroupFiles, userMediaMessages] =
+      await Promise.all([
+        UserProfile.findOne({ userId }).select("profilePicture").lean(),
+        UpdatePost.find({ authorId: userId })
+          .select("mediaUrl mediaUrls")
+          .lean(),
+        GroupFile.find({ uploader: userId }).select("fileUrl").lean(),
+        Message.find({ sender: userId, fileUrl: { $nin: [null, ""] } })
+          .select("fileUrl type")
+          .lean(),
+      ]);
+
+    await Promise.all([
+      UserProfile.findOneAndDelete({ userId }),
       UserSettings.findOneAndDelete({ userId }),
       Notification.deleteMany({ recipientId: userId }),
       Notification.updateMany(
@@ -355,29 +367,55 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
       ),
     ]);
 
-    // Best-effort Cloudinary cleanup for deleted user's profile avatar & update photos
-    const mediaUrlsToPurge = new Set();
-    if (deletedProfile?.profilePicture) {
-      mediaUrlsToPurge.add(deletedProfile.profilePicture);
+    // Best-effort Cloudinary cleanup across profiles, updates, chat files, and group docs
+    const purgeTasks = [];
+    const imageUrlsToPurge = new Set();
+    if (userProfileDoc?.profilePicture) {
+      imageUrlsToPurge.add(userProfileDoc.profilePicture);
     }
     for (const p of userPosts || []) {
-      if (p.mediaUrl) mediaUrlsToPurge.add(p.mediaUrl);
+      if (p.mediaUrl) imageUrlsToPurge.add(p.mediaUrl);
       if (Array.isArray(p.mediaUrls)) {
-        p.mediaUrls.forEach((u) => mediaUrlsToPurge.add(u));
+        p.mediaUrls.forEach((u) => imageUrlsToPurge.add(u));
       }
     }
-    const purgeIds = [];
-    for (const url of mediaUrlsToPurge) {
+    for (const url of imageUrlsToPurge) {
       if (typeof url !== "string") continue;
       const m = url.match(
         /\/((?:ascon_alumni_profiles|ascon_updates)\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
       );
-      if (m) purgeIds.push(decodeURIComponent(m[1]));
+      if (m) {
+        purgeTasks.push(cloudinary.uploader.destroy(decodeURIComponent(m[1])));
+      }
     }
-    if (purgeIds.length > 0) {
-      Promise.allSettled(
-        purgeIds.map((pid) => cloudinary.uploader.destroy(pid)),
-      ).catch(() => {});
+    for (const gf of userGroupFiles || []) {
+      if (typeof gf.fileUrl !== "string") continue;
+      const m = gf.fileUrl.match(/\/(ascon_group_docs\/[^?#]+)(?:[?#]|$)/);
+      if (m) {
+        purgeTasks.push(
+          cloudinary.uploader.destroy(decodeURIComponent(m[1]), {
+            resource_type: "raw",
+          }),
+        );
+      }
+    }
+    for (const msg of userMediaMessages || []) {
+      if (typeof msg.fileUrl !== "string") continue;
+      const isImage = msg.type === "image";
+      const pattern = isImage
+        ? /\/(ascon_chat_files\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/
+        : /\/(ascon_chat_files\/[^?#]+)(?:[?#]|$)/;
+      const m = msg.fileUrl.match(pattern);
+      if (m) {
+        purgeTasks.push(
+          cloudinary.uploader.destroy(decodeURIComponent(m[1]), {
+            resource_type: isImage ? "image" : "raw",
+          }),
+        );
+      }
+    }
+    if (purgeTasks.length > 0) {
+      Promise.allSettled(purgeTasks).catch(() => {});
     }
 
     res.json({
@@ -840,7 +878,8 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
     if (!profile)
       return res.status(404).json({ message: "User Profile not found" });
 
-    const parsedYear = year ? Number(year) : new Date().getFullYear();
+    const hasYear = year !== undefined && year !== null && year !== "";
+    const parsedYear = hasYear ? Number(year) : new Date().getFullYear();
     const maxYear = new Date().getFullYear() + 1;
     if (
       !Number.isInteger(parsedYear) ||
@@ -864,10 +903,21 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
           { $pull: { members: req.params.id, admins: req.params.id } },
         );
         if (oldGroup) {
-          await Conversation.updateOne(
+          const oldConv = await Conversation.findOneAndUpdate(
             { groupId: oldGroup._id },
-            { $pull: { participants: req.params.id } },
-          );
+            {
+              $pull: { participants: req.params.id },
+              $unset: { [`lastReadBy.${req.params.id}`]: "" },
+            },
+          )
+            .select("_id")
+            .lean();
+          if (req.io) {
+            req.io.in(req.params.id).socketsLeave(oldGroup._id.toString());
+            if (oldConv?._id) {
+              req.io.in(req.params.id).socketsLeave(oldConv._id.toString());
+            }
+          }
         }
       }
       const newGroupName = `Class of ${parsedYear}`;
@@ -882,8 +932,14 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
       if (newGroup) {
         await Conversation.updateOne(
           { groupId: newGroup._id },
-          { $addToSet: { participants: req.params.id } },
+          {
+            $addToSet: { participants: req.params.id },
+            $set: { [`lastReadBy.${req.params.id}`]: new Date() },
+          },
         );
+        if (req.io) {
+          req.io.in(req.params.id).socketsJoin(newGroup._id.toString());
+        }
       }
     }
 

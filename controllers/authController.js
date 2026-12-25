@@ -60,11 +60,31 @@ const mailerSend = new MailerSend({
   apiKey: process.env.MAILERSEND_API_KEY,
 });
 
+const htmlToPlainText = (html) =>
+  String(html ?? "")
+    .replace(
+      /<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)<\/a>/gi,
+      (_, href, label) => {
+        const cleanLabel = label.replace(/<[^>]*>?/gm, "").trim();
+        return cleanLabel ? `${cleanLabel} (${href})` : href;
+      },
+    )
+    .replace(/<[^>]*>?/gm, "")
+    .replace(/&copy;/g, "(c)")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
 const sendEmailViaMailerSend = async (
   toEmail,
   toName,
   subject,
   htmlContent,
+  textContent = null,
 ) => {
   if (!process.env.MAILERSEND_API_KEY) {
     console.warn(
@@ -85,7 +105,7 @@ const sendEmailViaMailerSend = async (
       .setTo(recipients)
       .setSubject(subject)
       .setHtml(htmlContent)
-      .setText(htmlContent.replace(/<[^>]*>?/gm, ""));
+      .setText(textContent || htmlToPlainText(htmlContent));
 
     const response = await mailerSend.email.send(emailParams);
     return response;
@@ -718,7 +738,8 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
       userAuth.email,
       userName,
       "ASCON Alumni - Password Reset",
-      `<h3>Password Reset Request</h3><p>Hello ${safeNameHtml},</p><p>You requested a password reset. Click the link below:</p><p><a href="${resetUrl}">Reset Password</a></p>`,
+      `<h3>Password Reset Request</h3><p>Hello ${safeNameHtml},</p><p>You requested a password reset. Click the link below:</p><p><a href="${resetUrl}">Reset Password</a></p><p style="word-break:break-all;font-size:12px;color:#666;">Or copy this link into your browser: ${resetUrl}</p>`,
+      `Password Reset Request\n\nHello ${userName},\n\nYou requested a password reset. Open the link below to set a new password:\n${resetUrl}\n\nThis link expires in 1 hour.`,
     );
     res.json({ message: genericMsg });
   } catch (error) {
@@ -746,25 +767,30 @@ exports.resetPassword = asyncHandler(async (req, res) => {
   }
 
   const hashedToken = hashToken(token);
-
-  const userAuth = await UserAuth.findOne({
-    resetPasswordToken: hashedToken,
-    resetPasswordExpires: { $gt: Date.now() },
-  });
-  if (!userAuth) throw new AppError("Invalid or expired token.", 400);
-
   const salt = await bcrypt.genSalt(10);
   const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-  userAuth.password = hashedPassword;
-  userAuth.resetPasswordToken = undefined;
-  userAuth.resetPasswordExpires = undefined;
-  userAuth.refreshTokens = [];
-  userAuth.fcmTokens = [];
-  userAuth.tokenVersion = (userAuth.tokenVersion || 0) + 1;
-  userAuth.passwordChangedAt = new Date();
-
-  await userAuth.save();
+  const userAuth = await UserAuth.findOneAndUpdate(
+    {
+      resetPasswordToken: hashedToken,
+      resetPasswordExpires: { $gt: Date.now() },
+    },
+    {
+      $set: {
+        password: hashedPassword,
+        refreshTokens: [],
+        fcmTokens: [],
+        passwordChangedAt: new Date(),
+      },
+      $unset: {
+        resetPasswordToken: 1,
+        resetPasswordExpires: 1,
+      },
+      $inc: { tokenVersion: 1 },
+    },
+    { returnDocument: "after" },
+  );
+  if (!userAuth) throw new AppError("Invalid or expired token.", 400);
 
   if (req.io) {
     req.io.in(userAuth._id.toString()).disconnectSockets(true);
@@ -777,8 +803,75 @@ exports.resetPassword = asyncHandler(async (req, res) => {
 // 9. LOGOUT
 // --------------------------------------------------------------------------
 exports.logout = asyncHandler(async (req, res) => {
-  const authenticatedUserId = req.user._id;
   const { fcmToken, refreshToken, logoutAllDevices } = req.body || {};
+  let authenticatedUserId = req.user?._id?.toString() || null;
+
+  if (!authenticatedUserId) {
+    const authHeader = req.header("Authorization");
+    const bearerToken =
+      authHeader && authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : null;
+    const accessToken = req.header("auth-token") || bearerToken;
+
+    if (accessToken) {
+      try {
+        const verifiedAccess = jwt.verify(accessToken, process.env.JWT_SECRET);
+        if (
+          verifiedAccess?._id &&
+          mongoose.Types.ObjectId.isValid(verifiedAccess._id) &&
+          verifiedAccess.type !== "refresh"
+        ) {
+          const account = await UserAuth.findById(verifiedAccess._id)
+            .select("_id tokenVersion")
+            .lean();
+          if (
+            account &&
+            (verifiedAccess.tv ?? 0) === (account.tokenVersion ?? 0)
+          ) {
+            authenticatedUserId = account._id.toString();
+          }
+        }
+      } catch (_) {
+        // Expired or invalid access token — fall back to refreshToken below
+      }
+    }
+
+    if (
+      !authenticatedUserId &&
+      refreshToken &&
+      typeof refreshToken === "string" &&
+      refreshToken.trim() !== ""
+    ) {
+      const cleanRefresh = refreshToken.trim();
+      try {
+        const verifiedRefresh = jwt.verify(
+          cleanRefresh,
+          process.env.REFRESH_SECRET,
+        );
+        if (
+          verifiedRefresh?._id &&
+          mongoose.Types.ObjectId.isValid(verifiedRefresh._id) &&
+          (!verifiedRefresh.type || verifiedRefresh.type === "refresh")
+        ) {
+          const account = await UserAuth.findOne({
+            _id: verifiedRefresh._id,
+            refreshTokens: { $in: [hashToken(cleanRefresh), cleanRefresh] },
+          })
+            .select("_id")
+            .lean();
+          if (account) {
+            authenticatedUserId = account._id.toString();
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (!authenticatedUserId) {
+    throw new AppError("Authentication required.", 401);
+  }
+
   const lastSeen = new Date();
   let shouldMarkOffline = true;
 

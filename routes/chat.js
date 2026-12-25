@@ -864,22 +864,16 @@ router.post(
         safeReplyTo = replyToId;
       }
 
-      let safeType = VALID_MESSAGE_TYPES.has(type) ? type : "text";
-      if (fileUrl && safeType === "text") {
-        const mime = (req.file?.mimetype || "").toLowerCase();
-        if (mime.startsWith("image/")) safeType = "image";
-        else if (mime.startsWith("audio/")) safeType = "audio";
-        else safeType = "file";
-      }
       let safePollId = null;
       if (pollId && pollId !== "null" && pollId !== "undefined") {
         if (!mongoose.Types.ObjectId.isValid(pollId)) {
           await cleanupChatUpload(req.file);
           return res.status(400).json({ message: "Invalid pollId." });
         }
-        const pollQuery = conversation.isGroup && conversation.groupId
-          ? { _id: pollId, group: conversation.groupId }
-          : { _id: pollId, group: null };
+        const pollQuery =
+          conversation.isGroup && conversation.groupId
+            ? { _id: pollId, group: conversation.groupId }
+            : { _id: pollId, group: null };
         const pollExists = await Poll.exists(pollQuery);
         if (!pollExists) {
           await cleanupChatUpload(req.file);
@@ -888,6 +882,31 @@ router.post(
             .json({ message: "Poll not found for this conversation." });
         }
         safePollId = pollId;
+      }
+
+      let safeType;
+      if (req.file) {
+        const mime = (req.file.mimetype || "").toLowerCase();
+        const origName = req.file.originalname || "";
+        const isStoredAsImage =
+          mime.startsWith("image/") &&
+          /\.(jpg|jpeg|png|webp|gif)$/i.test(origName);
+        const isAudio =
+          mime.startsWith("audio/") ||
+          /\.(m4a|mp3|wav|aac|ogg)$/i.test(origName);
+        if (isStoredAsImage) safeType = "image";
+        else if (isAudio) safeType = "audio";
+        else safeType = "file";
+      } else if (safePollId) {
+        safeType = "poll";
+      } else {
+        const requestedType = VALID_MESSAGE_TYPES.has(type) ? type : "text";
+        if (requestedType !== "text") {
+          return res
+            .status(400)
+            .json({ message: "Attachment is required for media messages." });
+        }
+        safeType = "text";
       }
 
       const newMessage = new Message({
@@ -999,7 +1018,7 @@ router.post(
 // ---------------------------------------------------------
 // 7. REST API REPLY ENDPOINT (For Background Notifications)
 // ---------------------------------------------------------
-router.post("/reply", verify, async (req, res) => {
+router.post("/reply", verify, sanitizeBody, async (req, res) => {
   try {
     const { conversationId, message } = req.body || {};
     const senderId = req.user._id;
@@ -1036,8 +1055,8 @@ router.post("/reply", verify, async (req, res) => {
           .json({ message: "You are no longer a participant of this group." });
       }
       if (
-        group.members.length !== conversation.participants.length ||
-        !conversation.groupName
+        !haveSameMembers(group.members, conversation.participants) ||
+        conversation.groupName !== group.name
       ) {
         conversation.participants = group.members;
         conversation.groupName = group.name;
@@ -1322,18 +1341,38 @@ router.delete("/message/:id", verify, async (req, res) => {
     if (!msg) return res.status(404).json({ message: "Not found" });
 
     const conversation = await Conversation.findById(msg.conversationId);
-    const isSender = msg.sender.toString() === req.user._id.toString();
+    if (!conversation) {
+      return res.status(404).json({ message: "Conversation not found." });
+    }
 
+    const isSender = msg.sender.toString() === req.user._id.toString();
     let isGroupAdmin = false;
-    if (conversation && conversation.groupId) {
-      const group = await Group.findById(conversation.groupId).select("admins");
-      if (
+    let isActiveMember = isParticipant(conversation, req.user._id);
+
+    if (conversation.isGroup && conversation.groupId) {
+      const group = await Group.findById(conversation.groupId).select(
+        "members admins",
+      );
+      isActiveMember = Boolean(
         group &&
-        group.admins &&
-        group.admins.some((id) => id.toString() === req.user._id.toString())
-      ) {
-        isGroupAdmin = true;
-      }
+          group.members &&
+          group.members.some(
+            (id) => id.toString() === req.user._id.toString(),
+          ),
+      );
+      isGroupAdmin = Boolean(
+        group &&
+          group.admins &&
+          group.admins.some(
+            (id) => id.toString() === req.user._id.toString(),
+          ),
+      );
+    }
+
+    if (!isActiveMember && !isGroupAdmin) {
+      return res.status(403).json({
+        message: "You are no longer a participant in this conversation.",
+      });
     }
 
     if (!isSender && !isGroupAdmin) {

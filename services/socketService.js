@@ -16,6 +16,7 @@ const { sendPersonalNotification } = require("../utils/notificationHandler");
 let io;
 let redisClient;
 let redisSubClient;
+let isClosing = false;
 const disconnectTimers = new Map();
 const callDisconnectTimers = new Map();
 
@@ -65,6 +66,7 @@ const getSocketCount = async (userId) => {
 };
 
 const initializeSocket = async (server, allowedOrigins = []) => {
+  isClosing = false;
   const ioConfig = {
     cors: {
       origin: (origin, callback) => {
@@ -793,7 +795,13 @@ const initializeSocket = async (server, allowedOrigins = []) => {
               },
               tokens: targetUser.fcmTokens,
               android: { priority: "high" },
-              apns: { headers: { "apns-priority": "10" } },
+              apns: {
+                headers: {
+                  "apns-priority": "5",
+                  "apns-push-type": "background",
+                },
+                payload: { aps: { "content-available": 1 } },
+              },
             };
 
             admin
@@ -1022,17 +1030,37 @@ const initializeSocket = async (server, allowedOrigins = []) => {
     socket.on("end_call", async ({ targetUserId, channelName } = {}) => {
       if (!channelName || typeof channelName !== "string") return;
       const safeChannel = channelName.trim();
+      const isGroupChannel = GROUP_CHANNEL_REGEX.test(safeChannel);
+      const targetStr =
+        targetUserId && mongoose.Types.ObjectId.isValid(targetUserId)
+          ? targetUserId.toString()
+          : null;
 
       let matchedActiveCall = false;
+      const cancelledGroupTargets = new Set();
+
       for (const [key, callData] of activeCallTimers.entries()) {
         if (
-          key.startsWith(`${safeChannel}_`) &&
-          (callData.caller === userId || callData.receiver === userId)
+          !key.startsWith(`${safeChannel}_`) ||
+          (callData.caller !== userId && callData.receiver !== userId)
         ) {
-          matchedActiveCall = true;
-          clearCallTimers(callData);
-          activeCallTimers.delete(key);
+          continue;
         }
+
+        if (isGroupChannel) {
+          if (targetStr) {
+            if (callData.receiver !== targetStr && callData.caller !== targetStr) {
+              continue;
+            }
+            cancelledGroupTargets.add(targetStr);
+          } else if (callData.caller === userId && callData.receiver) {
+            cancelledGroupTargets.add(callData.receiver);
+          }
+        }
+
+        matchedActiveCall = true;
+        clearCallTimers(callData);
+        activeCallTimers.delete(key);
       }
 
       try {
@@ -1100,19 +1128,25 @@ const initializeSocket = async (server, allowedOrigins = []) => {
 
       if (!matchedActiveCall) return;
 
-      if (targetUserId) {
-        socket.to(targetUserId).emit("call_ended", {
+      const notifyTargets = isGroupChannel
+        ? Array.from(cancelledGroupTargets)
+        : targetStr
+          ? [targetStr]
+          : [];
+
+      for (const recipientId of notifyTargets) {
+        socket.to(recipientId).emit("call_ended", {
           channelName: safeChannel,
           callerId: userId,
         });
-        sendPersonalNotification(targetUserId, "", "", {
+        sendPersonalNotification(recipientId, "", "", {
           type: "call_ended",
           channelName: safeChannel,
           reason: "Caller Ended",
         }).catch(() => {});
       }
 
-      if (!GROUP_CHANNEL_REGEX.test(safeChannel)) {
+      if (!isGroupChannel) {
         io.to(safeChannel).emit("call_ended", { channelName: safeChannel });
       }
     });
@@ -1199,6 +1233,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
     });
 
     socket.on("disconnect", async () => {
+      if (isClosing) return;
       try {
         const remainingSockets = await getSocketCount(userId);
         if (remainingSockets === 0) {
@@ -1245,6 +1280,7 @@ const initializeSocket = async (server, allowedOrigins = []) => {
                 );
               }
             }, CALL_DISCONNECT_GRACE_MS);
+            graceTimer.unref?.();
             callDisconnectTimers.set(userId, graceTimer);
           }
         }
@@ -1332,12 +1368,14 @@ const handleConnection = async (socket, userId) => {
 };
 
 const handleDisconnect = async (socket, userId) => {
+  if (isClosing) return;
   if (disconnectTimers.has(userId)) {
     clearTimeout(disconnectTimers.get(userId));
   }
 
   const timer = setTimeout(async () => {
     try {
+      if (isClosing) return;
       const count = await getSocketCount(userId);
       if (count === 0) {
         await forceOffline(userId);
@@ -1349,6 +1387,7 @@ const handleDisconnect = async (socket, userId) => {
     }
   }, 3000);
 
+  timer.unref?.();
   disconnectTimers.set(userId, timer);
 };
 
@@ -1357,8 +1396,7 @@ const getIO = () => {
   return io;
 };
 
-const closeSocket = async () => {
-  // Clear in-memory timers BEFORE disconnecting sockets so shutdown doesn't abort live calls
+const clearAllSocketTimers = () => {
   for (const timer of disconnectTimers.values()) clearTimeout(timer);
   disconnectTimers.clear();
   for (const timer of callDisconnectTimers.values()) clearTimeout(timer);
@@ -1368,12 +1406,22 @@ const closeSocket = async () => {
     if (callData.maxDurationTimer) clearTimeout(callData.maxDurationTimer);
   }
   activeCallTimers.clear();
+};
+
+const closeSocket = async () => {
+  isClosing = true;
+  // Clear in-memory timers BEFORE disconnecting sockets so shutdown doesn't abort live calls
+  clearAllSocketTimers();
 
   if (io) {
     io.disconnectSockets(true);
     await new Promise((resolve) => io.close(() => resolve()));
+    io = null;
     logger.info("🛑 Socket.io server closed.");
   }
+
+  // Sweep any timers created by in-flight async handlers before isClosing took effect
+  clearAllSocketTimers();
 
   if (redisClient && redisClient.isOpen) {
     try {

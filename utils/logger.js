@@ -18,11 +18,29 @@ const uppercaseLevel = winston.format((info) => {
   return info;
 });
 
-const logFormat = winston.format.printf(
-  ({ level, message, timestamp, stack }) => {
-    return `${timestamp} [${level}]: ${stack || message}`;
-  },
-);
+const SPLAT = Symbol.for("splat");
+
+const logFormat = winston.format.printf((info) => {
+  const { level, message, timestamp, stack } = info;
+  const splat = Array.isArray(info[SPLAT]) ? info[SPLAT] : [];
+  const extra = splat
+    .map((item) => {
+      if (item instanceof Error) return item.stack || item.message;
+      if (item && typeof item === "object") {
+        try {
+          return JSON.stringify(item);
+        } catch (_) {
+          return String(item);
+        }
+      }
+      return String(item);
+    })
+    .filter(Boolean)
+    .join(" ");
+
+  const base = stack || message;
+  return `${timestamp} [${level}]: ${extra ? `${base} ${extra}` : base}`;
+});
 
 const fileRotationOptions = {
   maxsize: 5 * 1024 * 1024, // 5 MB max per log file

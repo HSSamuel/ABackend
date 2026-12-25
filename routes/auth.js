@@ -12,7 +12,6 @@ const {
   logout,
 } = require("../controllers/authController");
 
-const verifyToken = require("./verifyToken");
 const { sanitizeBody } = require("../utils/sanitize");
 
 const passwordResetLimiter = rateLimit({
@@ -84,9 +83,9 @@ router.post("/forgot-password", passwordResetLimiter, forgotPassword);
 router.post("/reset-password", resetExecuteLimiter, resetPassword);
 
 // ==========================================
-// 🔒 PROTECTED ROUTES (Token Required)
+// 🔒 PROTECTED ROUTES (Access or Refresh Token Required)
 // ==========================================
-router.post("/logout", verifyToken, logout);
+router.post("/logout", refreshLimiter, logout);
 
 // ==========================================
 // 🔓 APP VERSION CONFIGURATION (Legacy alias synced with MIN_APP_VERSION)

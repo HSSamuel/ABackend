@@ -64,9 +64,11 @@ const sendBroadcastNotification = async (
   imageUrl = null,
 ) => {
   try {
+    const safeTitle = truncateText(title || "ASCON Alumni", 120);
+    const safeBody = truncateText(body || "New update from ASCON Alumni", 500);
     const newNotification = new Notification({
-      title,
-      message: body,
+      title: safeTitle,
+      message: safeBody,
       isBroadcast: true,
       data: data,
     });
@@ -113,8 +115,8 @@ const sendBroadcastNotification = async (
       const chunk = allTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
       const message = {
         notification: {
-          title: String(title || "ASCON Alumni"),
-          body: String(body || ""),
+          title: safeTitle,
+          body: safeBody,
           ...(safeImageUrl && { image: safeImageUrl }),
         },
         android: {
@@ -123,6 +125,15 @@ const sendBroadcastNotification = async (
             priority: "high",
             ...(safeImageUrl && { imageUrl: safeImageUrl }),
           },
+        },
+        apns: {
+          payload: {
+            aps: {
+              sound: "default",
+              ...(safeImageUrl ? { "mutable-content": 1 } : {}),
+            },
+          },
+          ...(safeImageUrl ? { fcmOptions: { imageUrl: safeImageUrl } } : {}),
         },
         data: safeData,
         tokens: chunk,
@@ -184,7 +195,10 @@ const buildPersonalFcmMessage = (tokens, title, body, data = {}) => {
     };
     message.android = { priority: "high" };
     message.apns = {
-      headers: { "apns-priority": "10" },
+      headers: {
+        "apns-priority": "5",
+        "apns-push-type": "background",
+      },
       payload: { aps: { "content-available": 1 } },
     };
   } else if (isChat) {
