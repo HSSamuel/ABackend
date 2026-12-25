@@ -1,14 +1,5 @@
 const router = require("express").Router();
 const mongoose = require("mongoose");
-const rateLimit = require("express-rate-limit");
-
-const verifyIdLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 60,
-  message: { message: "Too many verification requests. Please try again later." },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const UserSettings = require("../models/UserSettings");
@@ -527,59 +518,6 @@ router.get("/:userId", verifyToken, async (req, res) => {
     res.json({ success: true, data: fullDetails });
   } catch (err) {
     res.status(500).json({ message: err.message });
-  }
-});
-
-// =========================================================
-// 7. VERIFICATION ENDPOINT (PUBLIC)
-// =========================================================
-router.get("/verify/:id", verifyIdLimiter, async (req, res) => {
-  try {
-    const { id } = req.params;
-    let decoded;
-    try {
-      decoded = decodeURIComponent(id);
-    } catch {
-      return res.status(400).json({ message: "Malformed ID" });
-    }
-    // Only convert the first two hyphens (ASC-YYYY-XXXX) so fallback suffixes like FALLBACK-... stay intact
-    const formattedId = decoded
-      .trim()
-      .replace(/^([^-]+)-([^-]+)-/, "$1/$2/");
-
-    const profile = await UserProfile.findOne({ alumniId: formattedId });
-    if (!profile) return res.status(404).json({ message: "ID not found" });
-
-    const auth = await UserAuth.findById(profile.userId)
-      .select("isVerified")
-      .lean();
-    const isActive = Boolean(auth?.isVerified);
-
-    const publicProfile = isActive
-      ? {
-          fullName: profile.fullName,
-          profilePicture: profile.profilePicture,
-          programmeTitle: profile.programmeTitle,
-          yearOfAttendance: profile.yearOfAttendance,
-          alumniId: profile.alumniId,
-          status: "Active",
-          jobTitle: profile.jobTitle,
-          organization: profile.organization,
-        }
-      : {
-          fullName: "Verification Pending",
-          profilePicture: "",
-          programmeTitle: profile.programmeTitle || "",
-          yearOfAttendance: profile.yearOfAttendance || null,
-          alumniId: profile.alumniId,
-          status: "Pending",
-          jobTitle: "",
-          organization: "",
-        };
-
-    res.json(publicProfile);
-  } catch (err) {
-    res.status(500).json({ message: "Server Error" });
   }
 });
 

@@ -533,7 +533,7 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
     sendPersonalNotification(
       userAuth._id,
       "Account Verified! 🎉",
-      "Your ASCON Alumni account has been approved. You can now access your Digital ID.",
+      "Your ASCON Alumni account has been approved. Welcome to the ASCON Connect community!",
     ).catch((e) => console.error("Verify notification failed:", e));
 
     res.json({ message: "User Verified & Notified!" });

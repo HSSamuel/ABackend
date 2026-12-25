@@ -279,7 +279,7 @@ exports.register = asyncHandler(async (req, res) => {
           <ul style="color: #555555; line-height: 1.6; font-size: 15px; padding-left: 20px;">
               <li style="margin-bottom: 8px;"><strong>Smart Networking:</strong> Connect with peers based on shared skills and industries.</li>
               <li style="margin-bottom: 8px;"><strong>Real-Time Communication:</strong> Engage in seamless chat and voice calls with other alumni.</li>
-              <li style="margin-bottom: 8px;"><strong>Digital Identity:</strong> Access and share your verifiable digital ID card instantly.</li>
+              <li style="margin-bottom: 8px;"><strong>Community &amp; Services:</strong> Join your class group, vote in polls, and request official ASCON documents.</li>
               <li style="margin-bottom: 8px;"><strong>Exclusive Updates:</strong> Stay informed about upcoming events and programme highlights.</li>
           </ul>
 

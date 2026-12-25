@@ -773,3 +773,16 @@
 {"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-25 01:40:18"}
 {"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-25 01:40:18"}
 {"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-25 01:40:49"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-25 01:53:52"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-25 01:53:52"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-25 01:53:57"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-25 01:54:00"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-25 01:54:03"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-25 01:54:04"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-25 03:07:21"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-25 03:07:21"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-25 03:07:24"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-25 03:07:27"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-25 03:07:30"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-25 03:07:30"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-25 03:07:35"}
