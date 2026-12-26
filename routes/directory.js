@@ -153,7 +153,6 @@ router.get("/", verifyToken, async (req, res) => {
             { jobTitle: safeRegex },
             { organization: safeRegex },
             { programmeTitle: safeRegex },
-            { alumniId: safeRegex },
           ],
         });
       }
@@ -189,7 +188,6 @@ router.get("/", verifyToken, async (req, res) => {
           programmeTitle: 1,
           customProgramme: 1,
           yearOfAttendance: 1,
-          alumniId: 1,
           jobTitle: 1,
           organization: 1,
           skills: 1,

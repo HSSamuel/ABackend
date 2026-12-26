@@ -15,8 +15,7 @@ const asyncHandler = require("../utils/asyncHandler");
 const AppError = require("../utils/AppError");
 const logger = require("../utils/logger");
 
-// ✅ ID Generator & Notifications
-const { generateAlumniId } = require("../utils/idGenerator");
+// ✅ Notifications
 const { notifyPeersOfNewUser } = require("../utils/notificationHandler");
 const { cloudinary } = require("../config/cloudinary");
 
@@ -187,8 +186,6 @@ exports.register = asyncHandler(async (req, res) => {
     throw new AppError("Email already registered. Please Login.", 400);
   }
 
-  const generatedAlumniId = await generateAlumniId(yearOfAttendance);
-
   let savedAuth;
   let newUserProfile;
   let refreshToken;
@@ -236,7 +233,6 @@ exports.register = asyncHandler(async (req, res) => {
       organization,
       bio,
       profilePicture: profilePicUrl,
-      alumniId: generatedAlumniId,
     });
     await newUserProfile.save({ session });
 
@@ -289,7 +285,6 @@ exports.register = asyncHandler(async (req, res) => {
   if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
 
   const safeNameHtml = escapeHtml(fullName);
-  const safeAlumniIdHtml = escapeHtml(generatedAlumniId);
   const emailHtmlContent = `
       <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 25px; border: 1px solid #eaeaea; border-radius: 12px; background-color: #ffffff;">
           <div style="text-align: center; margin-bottom: 25px;">
@@ -303,8 +298,8 @@ exports.register = asyncHandler(async (req, res) => {
           </p>
 
           <div style="background-color: #F4F7F6; padding: 20px; border-radius: 8px; text-align: center; margin: 25px 0; border: 1px solid #e0e6ed;">
-              <p style="margin: 0; color: #666666; font-size: 13px; text-transform: uppercase; font-weight: bold; letter-spacing: 1px;">Your Official Alumni ID</p>
-              <h1 style="color: #1B5E3A; margin: 10px 0 0 0; letter-spacing: 2px; font-size: 28px;">${safeAlumniIdHtml}</h1>
+              <p style="margin: 0; color: #666666; font-size: 13px; text-transform: uppercase; font-weight: bold; letter-spacing: 1px;">Your Alumni Cohort</p>
+              <h1 style="color: #1B5E3A; margin: 10px 0 0 0; letter-spacing: 1px; font-size: 26px;">Class of ${yearOfAttendance}</h1>
           </div>
 
           <p style="color: #555555; line-height: 1.6; font-size: 15px;">
@@ -364,7 +359,6 @@ exports.register = asyncHandler(async (req, res) => {
       canEdit: false,
       hasSeenWelcome: false,
       yearOfAttendance: newUserProfile.yearOfAttendance,
-      alumniId: generatedAlumniId,
       profilePicture: newUserProfile.profilePicture,
     },
   });
@@ -436,7 +430,6 @@ exports.login = asyncHandler(async (req, res) => {
       canEdit: Boolean(userAuth.canEdit),
       profilePicture: userProfile?.profilePicture || "",
       hasSeenWelcome: Boolean(userAuth.hasSeenWelcome),
-      alumniId: userProfile?.alumniId || null,
       yearOfAttendance: userProfile?.yearOfAttendance || null,
     },
   });

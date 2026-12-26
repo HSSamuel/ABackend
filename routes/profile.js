@@ -12,7 +12,6 @@ const UpdatePost = require("../models/UpdatePost");
 const CallLog = require("../models/CallLog");
 const verifyToken = require("./verifyToken");
 const upload = require("../config/cloudinary");
-const { generateAlumniId } = require("../utils/idGenerator");
 const { notifyPeersOfNewUser } = require("../utils/notificationHandler");
 const { sanitizeMongoKeys } = require("../utils/sanitize");
 const logger = require("../utils/logger");
@@ -181,27 +180,7 @@ router.put("/update", verifyToken, (req, res) => {
         avatarPersisted = true;
       }
 
-      // 3. Mint Alumni ID only AFTER profile validation succeeds
-      let isFirstTimeSetup = false;
-      if (!updatedProfile.alumniId && newYear) {
-        const generatedAlumniId = await generateAlumniId(newYear);
-        const withId = await UserProfile.findOneAndUpdate(
-          {
-            userId: req.user._id,
-            $or: [
-              { alumniId: { $exists: false } },
-              { alumniId: null },
-              { alumniId: "" },
-            ],
-          },
-          { $set: { alumniId: generatedAlumniId } },
-          { new: true },
-        );
-        if (withId) {
-          updatedProfile = withId;
-          isFirstTimeSetup = true;
-        }
-      }
+      const isFirstTimeSetup = Boolean(!existingYear && newYear);
 
       // 4. INITIAL CLASS GROUP, CONVERSATION & SOCKET ROOM SYNC (only when year is set for the first time)
       if (!existingYear && newYear) {

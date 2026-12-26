@@ -18,7 +18,6 @@ const userProfileSchema = new mongoose.Schema(
       maxlength: 255,
       trim: true,
     },
-    alumniId: { type: String },
     profilePicture: { type: String, default: "" },
     bio: { type: String, default: "", trim: true, maxlength: 1000 },
 
@@ -63,13 +62,7 @@ userProfileSchema.index({
   jobTitle: "text",
   organization: "text",
 });
-userProfileSchema.index(
-  { alumniId: 1 },
-  {
-    unique: true,
-    partialFilterExpression: { alumniId: { $type: "string", $gt: "" } },
-  },
-);
+
 userProfileSchema.index({ yearOfAttendance: -1 });
 userProfileSchema.index({ programmeTitle: 1 });
 userProfileSchema.index({ skills: 1 });

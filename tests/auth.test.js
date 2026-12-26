@@ -1,26 +1,3 @@
-const { generateAlumniId } = require("../utils/idGenerator");
-
-describe("Alumni ID Generation Logic", () => {
-  it("should generate a correctly formatted random ID for a valid year", async () => {
-    const id = await generateAlumniId(2025);
-    expect(id).toMatch(/^ASC\/2025\/[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/);
-  });
-
-  it("should generate unique IDs across consecutive calls", async () => {
-    const id1 = await generateAlumniId(2025);
-    const id2 = await generateAlumniId(2025);
-    expect(id1).not.toBe(id2);
-  });
-
-  it("should fall back to the current year when given an invalid year", async () => {
-    const currentYear = new Date().getFullYear();
-    const id = await generateAlumniId("invalid");
-    expect(id).toMatch(
-      new RegExp(`^ASC/${currentYear}/[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$`),
-    );
-  });
-});
-
 describe("Mongo Key Sanitizer", () => {
   const { sanitizeMongoKeys } = require("../utils/sanitize");
 

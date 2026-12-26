@@ -67,7 +67,6 @@ const {
   sendBroadcastNotification,
   sendPersonalNotification,
 } = require("../utils/notificationHandler");
-const { generateAlumniId } = require("../utils/idGenerator");
 const {
   eventUpload,
   createEventHandler,
@@ -208,7 +207,6 @@ router.get("/users", verifyAdmin, async (req, res) => {
       {
         $addFields: {
           fullName: "$profile.fullName",
-          alumniId: "$profile.alumniId",
           programmeTitle: "$profile.programmeTitle",
           yearOfAttendance: "$profile.yearOfAttendance",
           profilePicture: "$profile.profilePicture",
@@ -245,7 +243,6 @@ router.get("/users", verifyAdmin, async (req, res) => {
         $or: [
           { "profile.fullName": { $regex: safeSearch, $options: "i" } },
           { email: { $regex: safeSearch, $options: "i" } },
-          { "profile.alumniId": { $regex: safeSearch, $options: "i" } },
           { "profile.programmeTitle": { $regex: safeSearch, $options: "i" } },
         ],
       };
@@ -585,18 +582,8 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
     if (userAuth.isVerified)
       return res.status(400).json({ message: "User is already verified." });
 
-    if (!userProfile.alumniId) {
-      const targetYear = userProfile.yearOfAttendance
-        ? Number(userProfile.yearOfAttendance)
-        : new Date().getFullYear();
-      userProfile.alumniId = await generateAlumniId(targetYear);
-      if (!userProfile.yearOfAttendance) {
-        userProfile.yearOfAttendance = targetYear;
-      }
-    }
-
     userAuth.isVerified = true;
-    await Promise.all([userAuth.save(), userProfile.save()]);
+    await userAuth.save();
 
     if (userProfile.yearOfAttendance) {
       upsertClassGroup(userAuth._id, userProfile.yearOfAttendance)
@@ -871,7 +858,6 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
     }
 
     const oldYear = profile.yearOfAttendance;
-    profile.alumniId = await generateAlumniId(parsedYear);
     profile.yearOfAttendance = parsedYear;
     await profile.save();
 
@@ -914,7 +900,10 @@ router.put("/users/:id/fix-id", verifyEditor, async (req, res) => {
       }
     }
 
-    res.json({ message: "ID Fixed Successfully!", alumniId: profile.alumniId });
+    res.json({
+      message: "Class year updated successfully!",
+      yearOfAttendance: profile.yearOfAttendance,
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

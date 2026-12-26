@@ -166,14 +166,13 @@ router.get("/:groupId/info", verifyToken, verifyGroupMember, async (req, res) =>
 
     const memberProfiles = await UserProfile.find({
       userId: { $in: group.members },
-    }).select("userId fullName profilePicture jobTitle alumniId");
+    }).select("userId fullName profilePicture jobTitle");
 
     const enrichedMembers = memberProfiles.map((p) => ({
       _id: p.userId,
       fullName: p.fullName,
       profilePicture: p.profilePicture,
       jobTitle: p.jobTitle,
-      alumniId: p.alumniId,
       isAdmin: isUserAdmin(group, p.userId),
     }));
 

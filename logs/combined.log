@@ -838,3 +838,42 @@
 {"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 09:18:33"}
 {"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 09:18:35"}
 {"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-26 09:18:37"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 11:16:30"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 11:16:30"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 11:16:37"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 11:16:41"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 11:16:46"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-26 11:16:51"}
+{"level":"warn","message":"⚠️ MongoDB disconnected.","timestamp":"2026-12-26 13:47:18"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:34:26"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:34:26"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:34:32"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:34:34"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:34:42"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:34:42"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:34:47"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:34:50"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 14:34:54"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-26 14:34:58"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:35:48"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:35:48"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:35:53"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:35:57"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:36:55"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:36:55"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:37:01"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:37:07"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 14:37:11"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-26 14:37:15"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:37:41"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:37:41"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:37:46"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:37:50"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 14:37:57"}
+{"level":"info","message":"🌍 Mode: production","timestamp":"2026-12-26 14:38:24"}
+{"level":"info","message":"✅ Environment Variables Validated","timestamp":"2026-12-26 14:38:24"}
+{"level":"info","message":"🔥 Firebase Admin Initialized Successfully","timestamp":"2026-12-26 14:38:29"}
+{"level":"info","message":"⏳ Attempting to connect to MongoDB...","timestamp":"2026-12-26 14:38:30"}
+{"level":"info","message":"✅ Connected to MongoDB Successfully!","timestamp":"2026-12-26 14:38:34"}
+{"level":"info","message":"🚀 Server is running on port 5000","timestamp":"2026-12-26 14:38:36"}
+{"level":"info","message":"\n⚠️ SIGINT received. Initiating graceful shutdown...","timestamp":"2026-12-26 14:44:57"}
