@@ -1,7 +1,6 @@
 const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
-const UserSettings = require("../models/UserSettings");
 const Group = require("../models/Group");
 const Conversation = require("../models/Conversation");
 
@@ -14,6 +13,7 @@ const axios = require("axios");
 const { MailerSend, EmailParams, Sender, Recipient } = require("mailersend");
 const asyncHandler = require("../utils/asyncHandler");
 const AppError = require("../utils/AppError");
+const logger = require("../utils/logger");
 
 // ✅ ID Generator & Notifications
 const { generateAlumniId } = require("../utils/idGenerator");
@@ -111,7 +111,9 @@ const sendEmailViaMailerSend = async (
     const response = await mailerSend.email.send(emailParams);
     return response;
   } catch (error) {
-    console.error("MailerSend Error:", error);
+    logger.error(
+      `MailerSend Error (${error?.statusCode || "unknown"}): ${error?.message || "Email send failed"}`,
+    );
     throw error;
   }
 };
@@ -187,6 +189,10 @@ exports.register = asyncHandler(async (req, res) => {
 
   const generatedAlumniId = await generateAlumniId(yearOfAttendance);
 
+  let savedAuth;
+  let newUserProfile;
+  let refreshToken;
+
   const session = await mongoose.startSession();
   session.startTransaction();
 
@@ -195,7 +201,7 @@ exports.register = asyncHandler(async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     const newAuthId = new mongoose.Types.ObjectId();
-    const refreshToken = signRefreshToken(newAuthId);
+    refreshToken = signRefreshToken(newAuthId);
     const cleanFcm = fcmToken && fcmToken.trim() !== "" ? fcmToken.trim() : null;
     if (cleanFcm) {
       await UserAuth.updateMany(
@@ -210,16 +216,17 @@ exports.register = asyncHandler(async (req, res) => {
       email: email,
       password: hashedPassword,
       isVerified: true,
+      hasSeenWelcome: false,
       provider: "local",
       fcmTokens: cleanFcm ? [cleanFcm] : [],
       refreshTokens: [hashToken(refreshToken)],
       isOnline: true,
     });
-    const savedAuth = await newUserAuth.save({ session });
+    savedAuth = await newUserAuth.save({ session });
 
     const profilePicUrl = req.file ? req.file.path : "";
 
-    const newUserProfile = new UserProfile({
+    newUserProfile = new UserProfile({
       userId: savedAuth._id,
       fullName,
       programmeTitle,
@@ -233,53 +240,57 @@ exports.register = asyncHandler(async (req, res) => {
     });
     await newUserProfile.save({ session });
 
-    const newUserSettings = new UserSettings({
-      userId: savedAuth._id,
-      hasSeenWelcome: false,
-    });
-    await newUserSettings.save({ session });
-
     await session.commitTransaction();
-    session.endSession();
+  } catch (err) {
+    await session.abortTransaction().catch(() => {});
+    await cleanupUploadedFile(req.file);
+    throw err;
+  } finally {
+    await session.endSession();
+  }
 
-    const newGroupName = `Class of ${yearOfAttendance}`;
-    (async () => {
-      let grp;
-      try {
+  // Post-commit side effects (never abort transaction or delete persisted avatar)
+  const newGroupName = `Class of ${yearOfAttendance}`;
+  (async () => {
+    let grp;
+    try {
+      grp = await Group.findOneAndUpdate(
+        { name: newGroupName, type: "Class" },
+        {
+          $addToSet: { members: savedAuth._id },
+          $setOnInsert: {
+            description: `Official group for the ${newGroupName}`,
+          },
+        },
+        { upsert: true, returnDocument: "after" },
+      );
+    } catch (groupErr) {
+      if (groupErr.code === 11000) {
         grp = await Group.findOneAndUpdate(
           { name: newGroupName, type: "Class" },
-          {
-            $addToSet: { members: savedAuth._id },
-            $setOnInsert: {
-              description: `Official group for the ${newGroupName}`,
-            },
-          },
-          { upsert: true, new: true },
+          { $addToSet: { members: savedAuth._id } },
+          { returnDocument: "after" },
         );
-      } catch (groupErr) {
-        if (groupErr.code === 11000) {
-          grp = await Group.findOneAndUpdate(
-            { name: newGroupName, type: "Class" },
-            { $addToSet: { members: savedAuth._id } },
-            { new: true },
-          );
-        } else {
-          throw groupErr;
-        }
+      } else {
+        throw groupErr;
       }
-      if (grp) {
-        await Conversation.updateOne(
-          { groupId: grp._id },
-          { $addToSet: { participants: savedAuth._id } },
-        );
-      }
-    })().catch((e) => console.error("Group Sync Error:", e));
+    }
+    if (grp) {
+      await Conversation.updateOne(
+        { groupId: grp._id },
+        {
+          $addToSet: { participants: savedAuth._id },
+          $set: { [`lastReadBy.${savedAuth._id}`]: new Date() },
+        },
+      );
+    }
+  })().catch((e) => logger.error(`Group Sync Error: ${e.message}`));
 
-    if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
+  if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
 
-    const safeNameHtml = escapeHtml(fullName);
-    const safeAlumniIdHtml = escapeHtml(generatedAlumniId);
-    const emailHtmlContent = `
+  const safeNameHtml = escapeHtml(fullName);
+  const safeAlumniIdHtml = escapeHtml(generatedAlumniId);
+  const emailHtmlContent = `
       <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 25px; border: 1px solid #eaeaea; border-radius: 12px; background-color: #ffffff;">
           <div style="text-align: center; margin-bottom: 25px;">
               <h2 style="color: #1B5E3A; margin: 0; font-size: 24px; letter-spacing: -0.5px;">ASCON Alumni Connect</h2>
@@ -314,51 +325,49 @@ exports.register = asyncHandler(async (req, res) => {
       </div>
       `;
 
-    sendEmailViaMailerSend(
-      email,
-      fullName,
-      "Welcome to ASCON Alumni Connect! 🚀",
-      emailHtmlContent,
-    ).catch((emailError) =>
-      console.error("Non-fatal: Welcome email failed to send.", emailError),
-    );
+  sendEmailViaMailerSend(
+    email,
+    fullName,
+    "Welcome to ASCON Alumni Connect! 🚀",
+    emailHtmlContent,
+  ).catch((emailError) =>
+    logger.warn(
+      `Non-fatal: Welcome email failed to send (${emailError?.message || "unknown"})`,
+    ),
+  );
 
-    notifyPeersOfNewUser(newUserProfile).catch((e) => console.error(e));
+  notifyPeersOfNewUser(newUserProfile).catch((e) =>
+    logger.error(`Peer notify error: ${e.message}`),
+  );
 
-    const token = jwt.sign(
-      {
-        _id: savedAuth._id,
-        isAdmin: false,
-        canEdit: false,
-        tv: 0,
-        type: "access",
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: "1d" },
-    );
+  const token = jwt.sign(
+    {
+      _id: savedAuth._id,
+      isAdmin: false,
+      canEdit: false,
+      tv: 0,
+      type: "access",
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: "1d" },
+  );
 
-    res.status(201).json({
-      message: "Registration successful!",
-      token: token,
-      refreshToken: refreshToken,
-      user: {
-        id: savedAuth._id,
-        fullName: newUserProfile.fullName,
-        email: savedAuth.email,
-        isAdmin: false,
-        canEdit: false,
-        hasSeenWelcome: false,
-        yearOfAttendance: newUserProfile.yearOfAttendance,
-        alumniId: generatedAlumniId,
-        profilePicture: newUserProfile.profilePicture,
-      },
-    });
-  } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
-    await cleanupUploadedFile(req.file);
-    throw err;
-  }
+  res.status(201).json({
+    message: "Registration successful!",
+    token: token,
+    refreshToken: refreshToken,
+    user: {
+      id: savedAuth._id,
+      fullName: newUserProfile.fullName,
+      email: savedAuth.email,
+      isAdmin: false,
+      canEdit: false,
+      hasSeenWelcome: false,
+      yearOfAttendance: newUserProfile.yearOfAttendance,
+      alumniId: generatedAlumniId,
+      profilePicture: newUserProfile.profilePicture,
+    },
+  });
 });
 
 // --------------------------------------------------------------------------
@@ -381,10 +390,7 @@ exports.login = asyncHandler(async (req, res) => {
   if (userAuth.isVerified === false)
     throw new AppError("Account pending approval.", 403);
 
-  const [userProfile, userSettings] = await Promise.all([
-    UserProfile.findOne({ userId: userAuth._id }).lean(),
-    UserSettings.findOne({ userId: userAuth._id }).lean(),
-  ]);
+  const userProfile = await UserProfile.findOne({ userId: userAuth._id }).lean();
 
   if (fcmToken) await manageFcmToken(userAuth._id, fcmToken);
 
@@ -429,7 +435,7 @@ exports.login = asyncHandler(async (req, res) => {
       isAdmin: Boolean(userAuth.isAdmin),
       canEdit: Boolean(userAuth.canEdit),
       profilePicture: userProfile?.profilePicture || "",
-      hasSeenWelcome: Boolean(userSettings?.hasSeenWelcome),
+      hasSeenWelcome: Boolean(userAuth.hasSeenWelcome),
       alumniId: userProfile?.alumniId || null,
       yearOfAttendance: userProfile?.yearOfAttendance || null,
     },
@@ -497,7 +503,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       : email.split("@")[0];
 
   let userAuth = await UserAuth.findOne({ email }).select("+refreshTokens");
-  let userProfile, userSettings;
+  let userProfile;
 
   if (!userAuth) {
     const session = await mongoose.startSession();
@@ -516,6 +522,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
         email: email,
         password: hashedPassword,
         isVerified: true,
+        hasSeenWelcome: false,
         provider: "google",
         fcmTokens: safeFcmTokens,
         isOnline: true,
@@ -539,18 +546,12 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       });
       await userProfile.save({ session });
 
-      userSettings = new UserSettings({
-        userId: userAuth._id,
-        hasSeenWelcome: false,
-      });
-      await userSettings.save({ session });
-
       await session.commitTransaction();
-      session.endSession();
     } catch (err) {
-      await session.abortTransaction();
-      session.endSession();
+      await session.abortTransaction().catch(() => {});
       throw err;
+    } finally {
+      await session.endSession();
     }
 
     if (req.io) req.io.emit("admin_stats_update", { type: "NEW_USER" });
@@ -562,7 +563,9 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       "Welcome to ASCON Alumni Connect! 🚀",
       `<p>Welcome to the platform, ${safeNameHtml}!</p>`,
     ).catch((emailError) =>
-      console.error("Non-fatal: Google welcome email failed.", emailError),
+      logger.warn(
+        `Non-fatal: Google welcome email failed (${emailError?.message || "unknown"})`,
+      ),
     );
   } else {
     // Prevent pre-account takeover: do not silently link Google Sign-In to an unverified local password account
@@ -573,10 +576,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       );
     }
 
-    [userProfile, userSettings] = await Promise.all([
-      UserProfile.findOne({ userId: userAuth._id }).lean(),
-      UserSettings.findOne({ userId: userAuth._id }).lean(),
-    ]);
+    userProfile = await UserProfile.findOne({ userId: userAuth._id }).lean();
   }
 
   if (!userAuth.isVerified)
@@ -624,7 +624,7 @@ exports.googleLogin = asyncHandler(async (req, res) => {
       isAdmin: Boolean(userAuth.isAdmin),
       canEdit: Boolean(userAuth.canEdit),
       profilePicture: userProfile?.profilePicture || "",
-      hasSeenWelcome: Boolean(userSettings?.hasSeenWelcome),
+      hasSeenWelcome: Boolean(userAuth.hasSeenWelcome),
       alumniId: userProfile?.alumniId || null,
       yearOfAttendance: userProfile?.yearOfAttendance || null,
     },
@@ -642,7 +642,9 @@ exports.refreshToken = asyncHandler(async (req, res) => {
 
   let verified;
   try {
-    verified = jwt.verify(refreshToken, process.env.REFRESH_SECRET);
+    verified = jwt.verify(refreshToken, process.env.REFRESH_SECRET, {
+      algorithms: ["HS256"],
+    });
   } catch (err) {
     throw new AppError("Invalid Refresh Token", 403);
   }
@@ -845,7 +847,9 @@ exports.logout = asyncHandler(async (req, res) => {
 
     if (accessToken) {
       try {
-        const verifiedAccess = jwt.verify(accessToken, process.env.JWT_SECRET);
+        const verifiedAccess = jwt.verify(accessToken, process.env.JWT_SECRET, {
+          algorithms: ["HS256"],
+        });
         if (
           verifiedAccess?._id &&
           mongoose.Types.ObjectId.isValid(verifiedAccess._id) &&
@@ -877,6 +881,7 @@ exports.logout = asyncHandler(async (req, res) => {
         const verifiedRefresh = jwt.verify(
           cleanRefresh,
           process.env.REFRESH_SECRET,
+          { algorithms: ["HS256"] },
         );
         if (
           verifiedRefresh?._id &&

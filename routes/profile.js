@@ -1,14 +1,21 @@
 const router = require("express").Router();
+const mongoose = require("mongoose");
+const bcrypt = require("bcryptjs");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
-const UserSettings = require("../models/UserSettings");
 const Group = require("../models/Group");
+const GroupFile = require("../models/GroupFile");
 const Conversation = require("../models/Conversation");
+const Message = require("../models/Message");
+const Notification = require("../models/Notification");
+const UpdatePost = require("../models/UpdatePost");
+const CallLog = require("../models/CallLog");
 const verifyToken = require("./verifyToken");
 const upload = require("../config/cloudinary");
 const { generateAlumniId } = require("../utils/idGenerator");
 const { notifyPeersOfNewUser } = require("../utils/notificationHandler");
 const { sanitizeMongoKeys } = require("../utils/sanitize");
+const logger = require("../utils/logger");
 
 // =========================================================
 // ✅ CLEANED: Profile Completeness Logic
@@ -68,8 +75,10 @@ const parseSkillsInput = (raw) => {
 
 const extractProfilePublicId = (url) => {
   if (typeof url !== "string") return null;
-  const match = url.match(/\/(ascon_alumni_profiles\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/);
-  return match ? match[1] : null;
+  const match = url.match(
+    /\/(ascon_alumni_profiles\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+  );
+  return match ? decodeURIComponent(match[1]) : null;
 };
 
 // =========================================================
@@ -94,6 +103,7 @@ router.put("/update", verifyToken, (req, res) => {
       });
     }
 
+    let avatarPersisted = false;
     try {
       const currentProfile = await UserProfile.findOne({
         userId: req.user._id,
@@ -165,8 +175,11 @@ router.put("/update", verifyToken, (req, res) => {
       let updatedProfile = await UserProfile.findOneAndUpdate(
         { userId: req.user._id },
         { $set: profileUpdateData },
-        { new: true, runValidators: true },
+        { returnDocument: "after", runValidators: true },
       );
+      if (req.file && updatedProfile) {
+        avatarPersisted = true;
+      }
 
       // 3. Mint Alumni ID only AFTER profile validation succeeds
       let isFirstTimeSetup = false;
@@ -219,7 +232,10 @@ router.put("/update", verifyToken, (req, res) => {
         if (newGroup) {
           await Conversation.updateOne(
             { groupId: newGroup._id },
-            { $addToSet: { participants: req.user._id } },
+            {
+              $addToSet: { participants: req.user._id },
+              $set: { [`lastReadBy.${req.user._id}`]: new Date() },
+            },
           );
           if (req.io) {
             req.io
@@ -237,28 +253,24 @@ router.put("/update", verifyToken, (req, res) => {
         }
       }
 
-      const [auth, currentSettings] = await Promise.all([
-        UserAuth.findById(req.user._id)
-          .select("email isVerified isAdmin canEdit isOnline lastSeen")
-          .lean(),
-        UserSettings.findOne({ userId: req.user._id }).lean(),
-      ]);
+      const auth = await UserAuth.findById(req.user._id)
+        .select(
+          "email isVerified isAdmin canEdit isOnline lastSeen hasSeenWelcome",
+        )
+        .lean();
 
       if (isFirstTimeSetup) {
         notifyPeersOfNewUser(updatedProfile).catch((err) =>
-          console.error("❌ Peer notification failed:", err),
+          logger.error(`❌ Peer notification failed: ${err.message}`),
         );
       }
 
       const completeness = calculateProfileCompleteness(updatedProfile);
       const profileObj = updatedProfile.toObject();
-      const settingsObj = currentSettings ? { ...currentSettings } : {};
       delete profileObj._id;
-      delete settingsObj._id;
 
       res.status(200).json({
         ...profileObj,
-        ...settingsObj,
         _id: req.user._id,
         userId: req.user._id,
         ...(auth
@@ -269,14 +281,17 @@ router.put("/update", verifyToken, (req, res) => {
               canEdit: auth.canEdit,
               isOnline: auth.isOnline,
               lastSeen: auth.lastSeen,
+              hasSeenWelcome: Boolean(auth.hasSeenWelcome),
             }
           : {}),
         profileCompletionPercent: completeness.percent,
         isProfileComplete: completeness.isComplete,
       });
     } catch (dbError) {
-      await cleanupAvatar(req.file);
-      console.error("❌ DATABASE ERROR:", dbError);
+      if (!avatarPersisted) {
+        await cleanupAvatar(req.file);
+      }
+      logger.error(`❌ Profile Update DB Error: ${dbError.message}`);
       const status =
         dbError.statusCode || (dbError.name === "ValidationError" ? 400 : 500);
       res.status(status).json({
@@ -294,12 +309,13 @@ router.put("/update", verifyToken, (req, res) => {
 // =========================================================
 router.get("/me", verifyToken, async (req, res) => {
   try {
-    const [auth, profile, settings] = await Promise.all([
-      UserAuth.findById(req.user._id).select(
-        "email isVerified isAdmin canEdit isOnline lastSeen",
-      ),
-      UserProfile.findOne({ userId: req.user._id }),
-      UserSettings.findOne({ userId: req.user._id }),
+    const [auth, profile] = await Promise.all([
+      UserAuth.findById(req.user._id)
+        .select(
+          "email isVerified isAdmin canEdit isOnline lastSeen hasSeenWelcome",
+        )
+        .lean(),
+      UserProfile.findOne({ userId: req.user._id }).lean(),
     ]);
 
     if (!auth || !profile) {
@@ -307,14 +323,10 @@ router.get("/me", verifyToken, async (req, res) => {
     }
 
     const completeness = calculateProfileCompleteness(profile);
-    const profileObj = profile.toObject();
-    const settingsObj = settings ? settings.toObject() : {};
-    delete profileObj._id;
-    delete settingsObj._id;
+    const { _id: _profileId, ...profileObj } = profile;
 
     const fullProfile = {
       ...profileObj,
-      ...settingsObj,
       _id: auth._id,
       userId: auth._id,
       email: auth.email,
@@ -323,6 +335,7 @@ router.get("/me", verifyToken, async (req, res) => {
       canEdit: auth.canEdit,
       isOnline: auth.isOnline,
       lastSeen: auth.lastSeen,
+      hasSeenWelcome: Boolean(auth.hasSeenWelcome),
       profileCompletionPercent: completeness.percent,
       isProfileComplete: completeness.isComplete,
     };
@@ -338,14 +351,231 @@ router.get("/me", verifyToken, async (req, res) => {
 // =========================================================
 router.put("/welcome-seen", verifyToken, async (req, res) => {
   try {
-    await UserSettings.findOneAndUpdate(
-      { userId: req.user._id },
-      { $set: { hasSeenWelcome: true } },
-      { upsert: true, new: true },
-    );
+    await UserAuth.findByIdAndUpdate(req.user._id, {
+      $set: { hasSeenWelcome: true },
+    });
     res.status(200).json({ message: "Welcome status updated" });
   } catch (err) {
     res.status(500).json({ message: err.message });
+  }
+});
+
+// =========================================================
+// 4. SELF-SERVICE ACCOUNT DELETION (Play Store / App Store Compliance)
+// =========================================================
+router.delete("/me", verifyToken, async (req, res) => {
+  const userId = req.user._id.toString();
+  const { password, confirmDelete } = req.body || {};
+
+  let session;
+  try {
+    const userAuth = await UserAuth.findById(userId).select(
+      "+password email provider isAdmin",
+    );
+    if (!userAuth) {
+      return res.status(404).json({ message: "Account not found." });
+    }
+
+    const superAdmins = (process.env.SUPER_ADMIN_EMAILS || "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
+    if (superAdmins.includes((userAuth.email || "").toLowerCase())) {
+      return res.status(403).json({
+        message: "Super-admin accounts cannot be self-deleted.",
+      });
+    }
+
+    if (userAuth.provider === "local") {
+      if (!password || typeof password !== "string") {
+        return res.status(400).json({
+          message: "Please enter your password to confirm account deletion.",
+        });
+      }
+      const validPass = await bcrypt.compare(password, userAuth.password);
+      if (!validPass) {
+        return res.status(401).json({ message: "Incorrect password." });
+      }
+    } else if (confirmDelete !== true) {
+      return res.status(400).json({
+        message: "Explicit confirmation is required to delete your account.",
+      });
+    }
+
+    const [
+      userProfileDoc,
+      userPosts,
+      userGroupFiles,
+      userMediaMessages,
+      affectedConvs,
+    ] = await Promise.all([
+      UserProfile.findOne({ userId }).select("profilePicture").lean(),
+      UpdatePost.find({ authorId: userId })
+        .select("mediaUrl mediaUrls mediaType")
+        .lean(),
+      GroupFile.find({ uploader: userId }).select("fileUrl").lean(),
+      Message.find({ sender: userId, fileUrl: { $nin: [null, ""] } })
+        .select("fileUrl type")
+        .lean(),
+      Conversation.find({
+        $or: [{ participants: userId }, { lastMessageSender: userId }],
+      })
+        .select("_id")
+        .lean(),
+    ]);
+
+    session = await mongoose.startSession();
+    session.startTransaction();
+
+    await UserAuth.findByIdAndDelete(userId, { session });
+    await Promise.all([
+      UserProfile.findOneAndDelete({ userId }, { session }),
+      Notification.deleteMany({ recipientId: userId }, { session }),
+      Notification.updateMany(
+        { $or: [{ readBy: userId }, { deletedBy: userId }] },
+        { $pull: { readBy: userId, deletedBy: userId } },
+        { session },
+      ),
+      Message.deleteMany({ sender: userId }, { session }),
+      Message.updateMany(
+        { "reactions.userId": userId },
+        { $pull: { reactions: { userId } } },
+        { session },
+      ),
+      Group.updateMany(
+        { $or: [{ members: userId }, { admins: userId }] },
+        { $pull: { members: userId, admins: userId } },
+        { session },
+      ),
+      Conversation.updateMany(
+        { participants: userId },
+        {
+          $pull: { participants: userId, deletedFor: userId },
+          $unset: { [`lastReadBy.${userId}`]: "" },
+        },
+        { session },
+      ),
+      UpdatePost.deleteMany({ authorId: userId }, { session }),
+      UpdatePost.updateMany(
+        { $or: [{ likes: userId }, { "comments.userId": userId }] },
+        { $pull: { likes: userId, comments: { userId } } },
+        { session },
+      ),
+      CallLog.deleteMany(
+        { $or: [{ caller: userId }, { receiver: userId }] },
+        { session },
+      ),
+      GroupFile.deleteMany({ uploader: userId }, { session }),
+    ]);
+
+    for (const conv of affectedConvs || []) {
+      const latestMsg = await Message.findOne({
+        conversationId: conv._id.toString(),
+      })
+        .sort({ _id: -1 })
+        .select("text type sender createdAt")
+        .session(session)
+        .lean();
+
+      const preview = !latestMsg
+        ? ""
+        : latestMsg.type === "image"
+          ? "Sent an image"
+          : latestMsg.type === "audio"
+            ? "Sent a voice note"
+            : latestMsg.type === "file"
+              ? "Sent a document"
+              : latestMsg.text || "";
+
+      await Conversation.updateOne(
+        { _id: conv._id },
+        {
+          $set: {
+            lastMessage: preview,
+            lastMessageSender: latestMsg ? latestMsg.sender : null,
+            ...(latestMsg ? { lastMessageAt: latestMsg.createdAt } : {}),
+          },
+        },
+        { session },
+      );
+    }
+
+    await session.commitTransaction();
+    await session.endSession();
+    session = null;
+
+    if (req.io) {
+      req.io.in(userId).disconnectSockets(true);
+      req.io.emit("admin_stats_update", { type: "USER_DELETED" });
+    }
+
+    // Best-effort Cloudinary purge after commit
+    const purgeTasks = [];
+    if (userProfileDoc?.profilePicture) {
+      const pid = extractProfilePublicId(userProfileDoc.profilePicture);
+      if (pid) purgeTasks.push(upload.cloudinary.uploader.destroy(pid));
+    }
+    for (const p of userPosts || []) {
+      const resType = p.mediaType === "video" ? "video" : "image";
+      const urls = new Set([
+        ...(Array.isArray(p.mediaUrls) ? p.mediaUrls : []),
+        ...(p.mediaUrl ? [p.mediaUrl] : []),
+      ]);
+      for (const u of urls) {
+        if (typeof u !== "string") continue;
+        const m = u.match(
+          /\/(ascon_updates\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/,
+        );
+        if (m) {
+          purgeTasks.push(
+            upload.cloudinary.uploader.destroy(decodeURIComponent(m[1]), {
+              resource_type: resType,
+            }),
+          );
+        }
+      }
+    }
+    for (const gf of userGroupFiles || []) {
+      if (typeof gf.fileUrl !== "string") continue;
+      const m = gf.fileUrl.match(/\/(ascon_group_docs\/[^?#]+)(?:[?#]|$)/);
+      if (m) {
+        purgeTasks.push(
+          upload.cloudinary.uploader.destroy(decodeURIComponent(m[1]), {
+            resource_type: "raw",
+          }),
+        );
+      }
+    }
+    for (const msg of userMediaMessages || []) {
+      if (typeof msg.fileUrl !== "string") continue;
+      const isImage = msg.type === "image";
+      const pattern = isImage
+        ? /\/(ascon_chat_files\/[^.?#]+?)(?:\.[a-zA-Z0-9]+)?(?:[?#]|$)/
+        : /\/(ascon_chat_files\/[^?#]+)(?:[?#]|$)/;
+      const m = msg.fileUrl.match(pattern);
+      if (m) {
+        purgeTasks.push(
+          upload.cloudinary.uploader.destroy(decodeURIComponent(m[1]), {
+            resource_type: isImage ? "image" : "raw",
+          }),
+        );
+      }
+    }
+    if (purgeTasks.length > 0) {
+      Promise.allSettled(purgeTasks).catch(() => {});
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Your account and all associated data have been permanently deleted.",
+    });
+  } catch (err) {
+    if (session) {
+      await session.abortTransaction().catch(() => {});
+      await session.endSession();
+    }
+    logger.error(`Self Account Delete Error (${userId}): ${err.message}`);
+    res.status(500).json({ message: "Failed to delete account." });
   }
 });
 

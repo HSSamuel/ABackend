@@ -134,7 +134,7 @@ app.use(
         return callback(new AppError("Not allowed by CORS", 403));
       }
     },
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization", "auth-token"],
     credentials: true,
   }),
@@ -214,6 +214,18 @@ mongoose
   .connect(process.env.DB_CONNECT)
   .then(async () => {
     logger.info("✅ Connected to MongoDB Successfully!");
+
+    if (process.env.USE_REDIS !== "true") {
+      try {
+        const UserAuth = require("./models/UserAuth");
+        await UserAuth.updateMany(
+          { isOnline: true },
+          { $set: { isOnline: false, lastSeen: new Date() } },
+        );
+      } catch (presenceErr) {
+        logger.warn(`⚠️ Failed to reset stale presence flags: ${presenceErr.message}`);
+      }
+    }
 
     try {
       ioInstance = await initializeSocket(server, allowedOrigins);

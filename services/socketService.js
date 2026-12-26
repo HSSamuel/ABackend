@@ -121,7 +121,9 @@ const initializeSocket = async (server, allowedOrigins = []) => {
         return next(new Error("Authentication error: Token required"));
       }
 
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const decoded = jwt.verify(token, process.env.JWT_SECRET, {
+        algorithms: ["HS256"],
+      });
       if (
         !decoded?._id ||
         !mongoose.Types.ObjectId.isValid(decoded._id) ||
@@ -156,21 +158,29 @@ const initializeSocket = async (server, allowedOrigins = []) => {
     }
   });
 
-  io.on("connection", async (socket) => {
+  io.on("connection", (socket) => {
     const userId = socket.userId;
     logger.info(`🔌 Socket Connected: ${socket.id} (User: ${userId})`);
 
     socket.join(userId);
-    try {
-      const userGroups = await Group.find({ members: userId }).select("_id");
-      if (userGroups && userGroups.length > 0) {
-        userGroups.forEach((group) => socket.join(group._id.toString()));
-      }
-    } catch (err) {
-      logger.error(`Error joining group rooms: ${err.message}`);
-    }
 
-    await handleConnection(socket, userId);
+    // Run async group room hydration & presence update without delaying listener registration
+    void (async () => {
+      try {
+        const userGroups = await Group.find({ members: userId })
+          .select("_id")
+          .lean();
+        if (socket.connected && userGroups && userGroups.length > 0) {
+          userGroups.forEach((group) => socket.join(group._id.toString()));
+        }
+      } catch (err) {
+        logger.error(`Error joining group rooms: ${err.message}`);
+      }
+
+      if (socket.connected) {
+        await handleConnection(socket, userId);
+      }
+    })();
 
     // ✅ INSTANT PRESENCE LISTENER: Fired when mobile app is minimized to background
     socket.on("go_offline", async () => {
@@ -943,8 +953,11 @@ const initializeSocket = async (server, allowedOrigins = []) => {
           }
           // Ignore duplicate answer_call on an already-answered group invite
           if (existingEntry?.answered) return;
-          const inGroup = await isGroupMember(groupMatch[1], userId);
-          if (!inGroup) return;
+          const [answererInGroup, callerInGroup] = await Promise.all([
+            isGroupMember(groupMatch[1], userId),
+            isGroupMember(groupMatch[1], resolvedCallerId),
+          ]);
+          if (!answererInGroup || !callerInGroup) return;
         } else {
           // Atomically transition 1-on-1 call from initiated/ringing -> ongoing only once
           const updatedLog = await CallLog.findOneAndUpdate(

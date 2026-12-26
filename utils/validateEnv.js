@@ -14,7 +14,9 @@ const validateEnv = () => {
     "EMAIL_FROM",
   ];
 
-  const missing = requiredEnv.filter((env) => !process.env[env]);
+  const missing = requiredEnv.filter(
+    (env) => !process.env[env] || !process.env[env].trim(),
+  );
 
   if (missing.length > 0) {
     logger.error(
@@ -58,8 +60,12 @@ const validateEnv = () => {
       ? rawFb
       : Buffer.from(rawFb, "base64").toString("utf8");
     const parsedFirebase = JSON.parse(fbJsonStr);
-    if (!parsedFirebase.project_id || !parsedFirebase.private_key) {
-      throw new Error("Missing project_id or private_key");
+    if (
+      !parsedFirebase.project_id ||
+      !parsedFirebase.private_key ||
+      !parsedFirebase.client_email
+    ) {
+      throw new Error("Missing project_id, client_email, or private_key");
     }
   } catch (err) {
     logger.error(
@@ -81,11 +87,38 @@ const validateEnv = () => {
     );
   }
 
-  if (process.env.REQUIRE_CALL_LOG === "false") {
-    logger.warn(
-      "⚠️  WARNING: REQUIRE_CALL_LOG=false (legacy v2.1.0 compatibility mode). Remove this env var after Play Store clients upgrade.",
+  const cleanupRejectedUploads = async (req) => {
+  const uploaded = [
+    ...(req.file ? [req.file] : []),
+    ...(Array.isArray(req.files) ? req.files : []),
+  ].filter((f) => f && f.filename);
+  if (uploaded.length === 0) return;
+
+  try {
+    const { cloudinary } = require("../config/cloudinary");
+    await Promise.allSettled(
+      uploaded.map((file) => {
+        const isImage =
+          Boolean(file.mimetype && file.mimetype.startsWith("image/")) &&
+          /\.(jpg|jpeg|png|webp|gif)$/i.test(file.originalname || "");
+        return cloudinary.uploader.destroy(file.filename, {
+          resource_type: isImage ? "image" : "raw",
+        });
+      }),
     );
+  } catch (_) {}
+};
+
+const sanitizeBody = (req, res, next) => {
+  try {
+    if (req.body && typeof req.body === "object") {
+      sanitizeMongoKeys(req.body);
+    }
+    next();
+  } catch (err) {
+    cleanupRejectedUploads(req).finally(() => next(err));
   }
+};
 
   logger.info(`🌍 Mode: ${process.env.NODE_ENV || "development"}`);
   logger.info("✅ Environment Variables Validated");

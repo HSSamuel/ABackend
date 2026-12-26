@@ -72,11 +72,22 @@ const cleanupUpdatePostImages = async (postDoc) => {
   }
 };
 
+const isGlobalEditor = (user) => Boolean(user && user.isAdmin && user.canEdit);
+
 const postCreateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
   keyGenerator: (req) => req.user?._id?.toString() || ipKeyGenerator(req.ip),
   message: { message: "You are posting too quickly. Please wait a moment." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const interactionLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 60,
+  keyGenerator: (req) => req.user?._id?.toString() || ipKeyGenerator(req.ip),
+  message: { message: "Too many actions. Please slow down." },
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -91,6 +102,7 @@ router.post(
   upload.array("media", 5),
   sanitizeBody,
   async (req, res) => {
+  let postPersisted = false;
   try {
     const { text } = req.body;
     let mediaUrls = [];
@@ -125,11 +137,12 @@ router.post(
     });
 
     const savedPost = await newPost.save();
+    postPersisted = true;
     const authorProfile = await UserProfile.findOne({ userId: req.user._id });
     const authorName = authorProfile?.fullName || "A member";
 
-    // Only broadcast globally for admin announcements to avoid platform-wide push spam
-    if (req.user.isAdmin) {
+    // Only broadcast globally for editor-privileged admin announcements
+    if (isGlobalEditor(req.user)) {
       let previewText = "shared a new update.";
       if (cleanText) {
         previewText =
@@ -170,7 +183,9 @@ router.post(
       },
     });
   } catch (err) {
-    await cleanupUpdateUploads(req.files);
+    if (!postPersisted) {
+      await cleanupUpdateUploads(req.files);
+    }
     res.status(500).json({ message: err.message });
   }
 });
@@ -180,15 +195,25 @@ router.post(
 // =========================================================
 router.get("/", verifyToken, async (req, res) => {
   try {
-    const posts = await UpdatePost.find({ isBlocked: false })
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const skip = (page - 1) * limit;
+
+    const rawPosts = await UpdatePost.find({ isBlocked: false })
       .sort({ createdAt: -1 })
-      .limit(50)
+      .skip(skip)
+      .limit(limit + 1)
       .lean();
+
+    const hasMore = rawPosts.length > limit;
+    const posts = hasMore ? rawPosts.slice(0, limit) : rawPosts;
 
     const authorIds = posts.map((post) => post.authorId);
     const profiles = await UserProfile.find({
       userId: { $in: authorIds },
-    }).lean();
+    })
+      .select("userId fullName profilePicture jobTitle")
+      .lean();
 
     const profileMap = {};
     profiles.forEach((p) => {
@@ -201,8 +226,10 @@ router.get("/", verifyToken, async (req, res) => {
         ...post,
         authorId: post.authorId.toString(),
         comments: post.comments || [],
+        likesCount: Array.isArray(post.likes) ? post.likes.length : 0,
+        commentsCount: Array.isArray(post.comments) ? post.comments.length : 0,
         author: {
-          _id: author.userId,
+          _id: author.userId || post.authorId,
           fullName: author.fullName || "Unknown Alumni",
           profilePicture: author.profilePicture || "",
           jobTitle: author.jobTitle || "Alumni",
@@ -213,7 +240,7 @@ router.get("/", verifyToken, async (req, res) => {
       };
     });
 
-    res.status(200).json({ success: true, data: feed });
+    res.status(200).json({ success: true, data: feed, page, limit, hasMore });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -301,7 +328,7 @@ router.get("/:id", verifyToken, async (req, res) => {
 // =========================================================
 // 4. LIKE / UNLIKE
 // =========================================================
-router.put("/:id/like", verifyToken, async (req, res) => {
+router.put("/:id/like", verifyToken, interactionLimiter, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid post ID" });
@@ -405,7 +432,7 @@ router.get("/:id/likes", verifyToken, async (req, res) => {
 // =========================================================
 // 5. ADD COMMENT
 // =========================================================
-router.post("/:id/comment", verifyToken, async (req, res) => {
+router.post("/:id/comment", verifyToken, interactionLimiter, async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid post ID" });
@@ -503,7 +530,7 @@ router.delete("/:id/comments/:commentId", verifyToken, async (req, res) => {
     if (
       comment.userId.toString() !== req.user._id.toString() &&
       post.authorId.toString() !== req.user._id.toString() &&
-      !req.user.isAdmin
+      !isGlobalEditor(req.user)
     ) {
       return res.status(403).json({ message: "Unauthorized" });
     }
@@ -625,7 +652,7 @@ router.delete("/:id", verifyToken, async (req, res) => {
 
     if (
       post.authorId.toString() !== req.user._id.toString() &&
-      !req.user.isAdmin
+      !isGlobalEditor(req.user)
     ) {
       return res.status(403).json({ message: "Unauthorized" });
     }

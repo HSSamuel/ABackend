@@ -136,7 +136,36 @@ router.get("/unread-count", verify, async (req, res) => {
 });
 
 // ==========================================
-// 4. MARK AS READ
+// 4. MARK ALL AS READ
+// ==========================================
+router.put("/read-all", verify, async (req, res) => {
+  try {
+    await Promise.all([
+      Notification.updateMany(
+        {
+          recipientId: req.user._id,
+          isBroadcast: { $ne: true },
+          isRead: false,
+        },
+        { $set: { isRead: true } },
+      ),
+      Notification.updateMany(
+        {
+          isBroadcast: true,
+          deletedBy: { $ne: req.user._id },
+          readBy: { $ne: req.user._id },
+        },
+        { $addToSet: { readBy: req.user._id } },
+      ),
+    ]);
+    res.json({ success: true, message: "All notifications marked as read" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ==========================================
+// 5. MARK AS READ
 // ==========================================
 router.put("/:id/read", verify, async (req, res) => {
   try {

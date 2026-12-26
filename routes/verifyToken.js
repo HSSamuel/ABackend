@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
+const logger = require("../utils/logger");
 
 module.exports = async function (req, res, next) {
   const authHeader = req.header("Authorization");
@@ -14,7 +15,9 @@ module.exports = async function (req, res, next) {
 
   let verified;
   try {
-    verified = jwt.verify(token, process.env.JWT_SECRET);
+    verified = jwt.verify(token, process.env.JWT_SECRET, {
+      algorithms: ["HS256"],
+    });
   } catch (err) {
     return res.status(401).json({ message: "Invalid or Expired Token" });
   }
@@ -56,6 +59,7 @@ module.exports = async function (req, res, next) {
 
     next();
   } catch (dbErr) {
+    logger.error(`verifyToken DB Error: ${dbErr.message}`);
     return res
       .status(500)
       .json({ message: "Authentication service temporarily unavailable." });

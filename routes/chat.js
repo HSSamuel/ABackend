@@ -106,9 +106,9 @@ const refreshConversationPreview = async (conversationId, fallbackTime) => {
   let newTime = fallbackTime || new Date();
 
   if (latestMsg) {
-    if (latestMsg.type === "image") newPreview = "📷 Image";
-    else if (latestMsg.type === "audio") newPreview = "🎤 Voice Note";
-    else if (latestMsg.type === "file") newPreview = "📎 Document";
+    if (latestMsg.type === "image") newPreview = "Sent an image";
+    else if (latestMsg.type === "audio") newPreview = "Sent a voice note";
+    else if (latestMsg.type === "file") newPreview = "Sent a document";
     else newPreview = latestMsg.text;
 
     newSender = latestMsg.sender;
@@ -181,24 +181,31 @@ const isParticipant = (conversation, userId) =>
 router.get("/unread-status", verify, async (req, res) => {
   try {
     const userIdStr = req.user._id.toString();
-    const conversations = await Conversation.find({
-      participants: req.user._id,
-      deletedFor: { $ne: req.user._id },
-    })
-      .select(`_id isGroup lastReadBy.${userIdStr}`)
-      .lean();
+    const [conversations, currentAuth] = await Promise.all([
+      Conversation.find({
+        participants: req.user._id,
+        deletedFor: { $ne: req.user._id },
+      })
+        .select(`_id isGroup lastReadBy.${userIdStr}`)
+        .lean(),
+      UserAuth.findById(req.user._id).select("createdAt").lean(),
+    ]);
 
     if (conversations.length === 0) {
       return res.status(200).json({ hasUnread: false, unreadCount: 0 });
     }
 
+    const accountCreatedAt = currentAuth?.createdAt
+      ? new Date(currentAuth.createdAt)
+      : null;
     const dmIds = [];
     const orBranches = [];
 
     for (const conv of conversations) {
       const cid = conv._id.toString();
       if (conv.isGroup) {
-        const lastRead = getLastReadDate(conv.lastReadBy, userIdStr);
+        const lastRead =
+          getLastReadDate(conv.lastReadBy, userIdStr) || accountCreatedAt;
         orBranches.push(
           lastRead
             ? { conversationId: cid, createdAt: { $gt: lastRead } }
@@ -237,17 +244,24 @@ router.get("/unread-status", verify, async (req, res) => {
 router.get("/", verify, async (req, res) => {
   try {
     const userIdStr = req.user._id.toString();
-    const chats = await Conversation.find({
-      participants: { $in: [req.user._id] },
-      deletedFor: { $ne: req.user._id },
-      lastMessage: { $nin: [null, ""] },
-    })
-      .select(
-        `participants lastMessage lastMessageSender lastMessageAt isGroup groupName groupAdmin groupId createdAt updatedAt lastReadBy.${userIdStr}`,
-      )
-      .populate("groupId", "name icon")
-      .sort({ lastMessageAt: -1 })
-      .lean();
+    const [chats, currentAuth] = await Promise.all([
+      Conversation.find({
+        participants: { $in: [req.user._id] },
+        deletedFor: { $ne: req.user._id },
+        lastMessage: { $nin: [null, ""] },
+      })
+        .select(
+          `participants lastMessage lastMessageSender lastMessageAt isGroup groupName groupAdmin groupId createdAt updatedAt lastReadBy.${userIdStr}`,
+        )
+        .populate("groupId", "name icon")
+        .sort({ lastMessageAt: -1 })
+        .lean(),
+      UserAuth.findById(req.user._id).select("createdAt").lean(),
+    ]);
+
+    const accountCreatedAt = currentAuth?.createdAt
+      ? new Date(currentAuth.createdAt)
+      : null;
 
     // Only hydrate participant profiles/presence for 1-on-1 DMs (avoids serializing hundreds of group members)
     const dmParticipantIds = new Set();
@@ -257,7 +271,8 @@ router.get("/", verify, async (req, res) => {
     for (const chat of chats) {
       const cid = chat._id.toString();
       if (chat.isGroup) {
-        const lastRead = getLastReadDate(chat.lastReadBy, userIdStr);
+        const lastRead =
+          getLastReadDate(chat.lastReadBy, userIdStr) || accountCreatedAt;
         groupUnreadOrBranches.push(
           lastRead
             ? { conversationId: cid, createdAt: { $gt: lastRead } }
@@ -272,7 +287,6 @@ router.get("/", verify, async (req, res) => {
     }
 
     const dmIdArray = Array.from(dmParticipantIds);
-    const chatIdStrings = chats.map((c) => c._id.toString());
     const currentUserObjId = new mongoose.Types.ObjectId(req.user._id);
 
     const unreadOrBranches = [...groupUnreadOrBranches];
@@ -283,7 +297,29 @@ router.get("/", verify, async (req, res) => {
       });
     }
 
-    const [profiles, auths, unreadAgg, lastMsgAgg] = await Promise.all([
+    // Index-backed O(1) lookup per DM using { conversationId: 1, _id: -1 } (avoids full-history sort)
+    const fetchDmLastStatuses = async () => {
+      const results = [];
+      const BATCH = 25;
+      for (let i = 0; i < dmChatIds.length; i += BATCH) {
+        const chunk = dmChatIds.slice(i, i + BATCH);
+        const docs = await Promise.all(
+          chunk.map((cid) =>
+            Message.findOne({
+              conversationId: cid,
+              deletedFor: { $ne: currentUserObjId },
+            })
+              .sort({ _id: -1 })
+              .select("conversationId status isRead")
+              .lean(),
+          ),
+        );
+        results.push(...docs.filter(Boolean));
+      }
+      return results;
+    };
+
+    const [profiles, auths, unreadAgg, lastMsgDocs] = await Promise.all([
       dmIdArray.length > 0
         ? UserProfile.find({ userId: { $in: dmIdArray } })
             .select("userId fullName profilePicture jobTitle")
@@ -306,24 +342,7 @@ router.get("/", verify, async (req, res) => {
             { $group: { _id: "$conversationId", count: { $sum: 1 } } },
           ])
         : Promise.resolve([]),
-      chatIdStrings.length > 0
-        ? Message.aggregate([
-            {
-              $match: {
-                conversationId: { $in: chatIdStrings },
-                deletedFor: { $ne: currentUserObjId },
-              },
-            },
-            { $sort: { _id: -1 } },
-            {
-              $group: {
-                _id: "$conversationId",
-                status: { $first: "$status" },
-                isRead: { $first: "$isRead" },
-              },
-            },
-          ])
-        : Promise.resolve([]),
+      dmChatIds.length > 0 ? fetchDmLastStatuses() : Promise.resolve([]),
     ]);
 
     const profileMap = {};
@@ -337,8 +356,8 @@ router.get("/", verify, async (req, res) => {
     });
 
     const lastMsgMap = {};
-    lastMsgAgg.forEach((m) => {
-      lastMsgMap[m._id.toString()] = m;
+    lastMsgDocs.forEach((m) => {
+      lastMsgMap[m.conversationId.toString()] = m;
     });
 
     const enrichedChats = chats.map((chat) => {
@@ -443,7 +462,10 @@ router.post("/start", verify, async (req, res) => {
           ) {
             await Conversation.updateOne(
               { _id: chat._id },
-              { $addToSet: { participants: req.user._id } },
+              {
+                $addToSet: { participants: req.user._id },
+                $set: { [`lastReadBy.${req.user._id}`]: new Date() },
+              },
             );
             chat.participants.push(req.user._id);
           } else {
@@ -918,7 +940,7 @@ router.post(
       else if (safeType === "audio") lastMessagePreview = "Sent a voice note";
       else if (safeType === "file") lastMessagePreview = "Sent a document";
       else if (!lastMessagePreview && fileUrl) {
-        lastMessagePreview = "📎 Sent an attachment";
+        lastMessagePreview = "Sent an attachment";
       }
 
       await Conversation.findByIdAndUpdate(activeConvId, {

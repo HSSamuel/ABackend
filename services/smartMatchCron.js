@@ -1,14 +1,40 @@
 const cron = require("node-cron");
+const mongoose = require("mongoose");
 const UserProfile = require("../models/UserProfile");
 const UserAuth = require("../models/UserAuth");
 const logger = require("../utils/logger");
 const { sendPersonalNotification } = require("../utils/notificationHandler");
+
+const cronLockSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 12 }, // 12h TTL
+});
+const CronLock =
+  mongoose.models.CronLock || mongoose.model("CronLock", cronLockSchema);
+
+const yieldToEventLoop = () =>
+  new Promise((resolve) => setImmediate(resolve));
 
 const runWeeklySmartMatch = () => {
   // Runs every Tuesday at 9:00 AM WAT (Africa/Lagos)
   return cron.schedule(
     "0 9 * * 2",
     async () => {
+      const runDateKey = new Date().toISOString().slice(0, 10);
+      const lockId = `smart_match_${runDateKey}`;
+      try {
+        await CronLock.create({ _id: lockId });
+      } catch (lockErr) {
+        if (lockErr.code === 11000) {
+          logger.info(
+            `⏭️ Smart Match Engine already acquired by another instance (${lockId}).`,
+          );
+          return;
+        }
+        logger.error(`❌ Smart Match lock error: ${lockErr.message}`);
+        return;
+      }
+
       logger.info("🤖 Starting Weekly Smart Match Engine...");
 
       try {
@@ -69,8 +95,13 @@ const runWeeklySmartMatch = () => {
         }
 
         const notificationsToSend = [];
+        let processedUsers = 0;
 
         for (const user of verifiedProfiles) {
+          processedUsers++;
+          if (processedUsers % 100 === 0) {
+            await yieldToEventLoop();
+          }
           if (!pushableIdSet.has(user.uidStr)) continue;
           if (!user.cleanProg && !user.yearOfAttendance && user.skillSet.size === 0) {
             continue;

@@ -2,7 +2,6 @@ const router = require("express").Router();
 const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
-const UserSettings = require("../models/UserSettings");
 const verifyToken = require("./verifyToken");
 
 // =========================================================
@@ -488,25 +487,20 @@ router.get("/:userId", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid user ID" });
     }
 
-    const [auth, profile, settings] = await Promise.all([
-      UserAuth.findById(req.params.userId).select(
-        "email isOnline lastSeen isVerified",
-      ),
-      UserProfile.findOne({ userId: req.params.userId }),
-      UserSettings.findOne({ userId: req.params.userId }),
+    const [auth, profile] = await Promise.all([
+      UserAuth.findById(req.params.userId)
+        .select("email isOnline lastSeen isVerified")
+        .lean(),
+      UserProfile.findOne({ userId: req.params.userId }).lean(),
     ]);
 
     if (!profile || !auth || auth.isVerified === false)
       return res.status(404).json({ message: "User not found" });
 
-    const profileObj = profile.toObject();
-    const settingsObj = settings ? settings.toObject() : {};
-    delete profileObj._id;
-    delete settingsObj._id;
+    const { _id: _profileId, ...profileObj } = profile;
 
     const fullDetails = {
       ...profileObj,
-      ...settingsObj,
       _id: auth._id,
       userId: auth._id,
       email: auth.email,

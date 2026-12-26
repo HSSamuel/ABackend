@@ -109,26 +109,44 @@ exports.generateToken = async (req, res) => {
           .json({ error: "You are not a member of this group." });
       }
 
-      let groupSession;
-      try {
-        groupSession = await GroupCallSession.findOneAndUpdate(
-          { channelName: safeChannel },
-          {
-            $setOnInsert: {
-              channelName: safeChannel,
-              groupId,
-              startedAt: new Date(),
+      let groupSession = await GroupCallSession.findOne({
+        channelName: safeChannel,
+      }).lean();
+
+      if (!groupSession) {
+        // Prevent flooding groupcallsessions or bypassing the 45-min cap with rapid suffix cycling
+        const recentWindow = new Date(Date.now() - 15 * 60 * 1000);
+        const recentGroupSessions = await GroupCallSession.countDocuments({
+          groupId,
+          createdAt: { $gte: recentWindow },
+        });
+        if (recentGroupSessions >= 3) {
+          return res.status(429).json({
+            error:
+              "Too many group call sessions started recently. Please join the active call or wait a few minutes.",
+          });
+        }
+
+        try {
+          groupSession = await GroupCallSession.findOneAndUpdate(
+            { channelName: safeChannel },
+            {
+              $setOnInsert: {
+                channelName: safeChannel,
+                groupId,
+                startedAt: new Date(),
+              },
             },
-          },
-          { upsert: true, new: true },
-        ).lean();
-      } catch (upsertErr) {
-        if (upsertErr.code === 11000) {
-          groupSession = await GroupCallSession.findOne({
-            channelName: safeChannel,
-          }).lean();
-        } else {
-          throw upsertErr;
+            { upsert: true, returnDocument: "after" },
+          ).lean();
+        } catch (upsertErr) {
+          if (upsertErr.code === 11000) {
+            groupSession = await GroupCallSession.findOne({
+              channelName: safeChannel,
+            }).lean();
+          } else {
+            throw upsertErr;
+          }
         }
       }
 

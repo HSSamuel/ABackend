@@ -117,6 +117,8 @@ const isUserMember = (group, userId) => {
   );
 };
 
+const isGlobalEditor = (user) => Boolean(user && user.isAdmin && user.canEdit);
+
 const verifyGroupMember = async (req, res, next) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.groupId)) {
@@ -143,7 +145,7 @@ const verifyGroupAdmin = async (req, res, next) => {
     }
     const group = await Group.findById(req.params.groupId);
     if (!group) return res.status(404).json({ message: "Group not found" });
-    if (!isUserAdmin(group, req.user._id) && !req.user.isAdmin) {
+    if (!isUserAdmin(group, req.user._id) && !isGlobalEditor(req.user)) {
       return res
         .status(403)
         .json({ message: "Only Group Admins can perform this action." });
@@ -182,7 +184,7 @@ router.get("/:groupId/info", verifyToken, verifyGroupMember, async (req, res) =>
         members: enrichedMembers,
         admins: group.admins || [],
         isCurrentUserAdmin:
-          isUserAdmin(group, req.user._id) || Boolean(req.user.isAdmin),
+          isUserAdmin(group, req.user._id) || isGlobalEditor(req.user),
       },
     });
   } catch (err) {
@@ -329,7 +331,8 @@ router.delete(
       const isUploader =
         file.uploader &&
         file.uploader.toString() === req.user._id.toString();
-      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
+      const isAdmin =
+        isUserAdmin(group, req.user._id) || isGlobalEditor(req.user);
 
       if (!isUploader && !isAdmin) {
         return res
@@ -395,7 +398,7 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
     if (!group) return res.status(404).json({ message: "Group not found" });
 
     const amIMember = isUserMember(group, req.user._id);
-    if (!amIMember && !req.user.isAdmin) {
+    if (!amIMember && !isGlobalEditor(req.user)) {
       return res
         .status(403)
         .json({ message: "Only group members can manage this group." });
@@ -407,7 +410,8 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
         .json({ message: "Target user is not a member of this group." });
     }
 
-    const amIAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
+    const amIAdmin =
+      isUserAdmin(group, req.user._id) || isGlobalEditor(req.user);
     const hasNoAdmins = !group.admins || group.admins.length === 0;
 
     // Allow claiming admin ONLY if the group has no admins AND the caller is claiming for themselves
@@ -450,7 +454,7 @@ router.put("/:groupId/toggle-admin", verifyToken, async (req, res) => {
         await group.save();
       }
     } else {
-      if (group.admins.length <= 1 && !req.user.isAdmin) {
+      if (group.admins.length <= 1 && !isGlobalEditor(req.user)) {
         return res
           .status(400)
           .json({ message: "Cannot dismiss the last remaining group admin." });
@@ -505,7 +509,7 @@ router.put(
       if (
         isUserAdmin(group, targetStr) &&
         (group.admins || []).length <= 1 &&
-        !req.user.isAdmin
+        !isGlobalEditor(req.user)
       ) {
         return res.status(400).json({
           message: "Cannot remove the last remaining group admin.",
@@ -520,8 +524,11 @@ router.put(
 
       const groupConv = await Conversation.findOneAndUpdate(
         { groupId: req.params.groupId },
-        { $pull: { participants: targetUserId } },
-        { new: true },
+        {
+          $pull: { participants: targetUserId },
+          $unset: { [`lastReadBy.${targetStr}`]: "" },
+        },
+        { returnDocument: "after" },
       )
         .select("_id")
         .lean();
@@ -657,7 +664,8 @@ router.delete(
       const isPoster =
         notice.postedBy &&
         notice.postedBy.toString() === req.user._id.toString();
-      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
+      const isAdmin =
+        isUserAdmin(group, req.user._id) || isGlobalEditor(req.user);
 
       if (!isPoster && !isAdmin) {
         return res
@@ -693,7 +701,8 @@ router.put(
       const isPoster =
         notice.postedBy &&
         notice.postedBy.toString() === req.user._id.toString();
-      const isAdmin = isUserAdmin(group, req.user._id) || req.user.isAdmin;
+      const isAdmin =
+        isUserAdmin(group, req.user._id) || isGlobalEditor(req.user);
 
       if (!isPoster && !isAdmin) {
         return res

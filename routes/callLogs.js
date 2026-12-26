@@ -12,14 +12,20 @@ const { cancelCallTimersForChannel } = require("../services/socketService");
 router.get("/", verify, async (req, res) => {
   try {
     const userId = req.user._id.toString();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const skip = (page - 1) * limit;
 
-    const logs = await CallLog.find({
+    const rawLogs = await CallLog.find({
       $or: [{ caller: userId }, { receiver: userId }],
       deletedFor: { $ne: userId },
     })
       .sort({ createdAt: -1 })
-      .limit(50)
+      .skip(skip)
+      .limit(limit + 1)
       .lean();
+    const hasMore = rawLogs.length > limit;
+    const logs = hasMore ? rawLogs.slice(0, limit) : rawLogs;
 
     const otherIds = [
       ...new Set(
@@ -61,7 +67,7 @@ router.get("/", verify, async (req, res) => {
       };
     });
 
-    res.json({ success: true, data: enrichedLogs });
+    res.json({ success: true, data: enrichedLogs, page, limit, hasMore });
   } catch (err) {
     console.error("Call Logs Error:", err);
     res.status(500).json({ success: false, message: "Failed to fetch logs" });
@@ -96,6 +102,7 @@ router.post("/decline", verify, async (req, res) => {
       mongoose.Types.ObjectId.isValid(targetUserId)
     ) {
       filter.caller = targetUserId;
+      filter.createdAt = { $gte: new Date(Date.now() - 5 * 60 * 1000) };
     } else {
       return res
         .status(400)

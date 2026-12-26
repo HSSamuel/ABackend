@@ -2,7 +2,6 @@ const router = require("express").Router();
 const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
-const UserSettings = require("../models/UserSettings");
 
 // Related Models for Cascade Delete
 const Message = require("../models/Message");
@@ -69,6 +68,12 @@ const {
   sendPersonalNotification,
 } = require("../utils/notificationHandler");
 const { generateAlumniId } = require("../utils/idGenerator");
+const {
+  eventUpload,
+  createEventHandler,
+  updateEventHandler,
+  deleteEventHandler,
+} = require("../controllers/eventController");
 
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -140,34 +145,6 @@ const cleanupContentImageUrls = async (doc) => {
   }
 };
 
-const eventSchema = Joi.object({
-  title: Joi.string().trim().min(3).max(200).required(),
-  description: Joi.string().trim().max(5000).optional().allow(""),
-  date: Joi.date().optional().allow("", null),
-  time: Joi.string().trim().max(100).optional().allow(""),
-  location: Joi.string().trim().max(250).optional().allow(""),
-  type: Joi.string()
-    .valid(
-      "News",
-      "Event",
-      "Reunion",
-      "Webinar",
-      "Seminar",
-      "Conference",
-      "Workshop",
-      "Symposium",
-      "AGM",
-      "Induction",
-    )
-    .default("News"),
-  image: Joi.string()
-    .trim()
-    .uri({ scheme: ["http", "https"] })
-    .max(1000)
-    .optional()
-    .allow(""),
-});
-
 const programmeSchema = Joi.object({
   title: Joi.string().trim().min(3).max(200).required(),
   description: Joi.string().trim().max(5000).optional().allow(""),
@@ -226,7 +203,6 @@ router.get("/users", verifyAdmin, async (req, res) => {
           resetPasswordToken: 0,
           resetPasswordExpires: 0,
           "profile._id": 0,
-          "settings._id": 0,
         },
       },
       {
@@ -259,15 +235,6 @@ router.get("/users", verifyAdmin, async (req, res) => {
             },
           },
           { $unwind: { path: "$profile", preserveNullAndEmptyArrays: true } },
-          {
-            $lookup: {
-              from: "usersettings",
-              localField: "_id",
-              foreignField: "userId",
-              as: "settings",
-            },
-          },
-          { $unwind: { path: "$settings", preserveNullAndEmptyArrays: true } },
           ...projectAndFormatStages,
         ]),
         UserAuth.countDocuments(),
@@ -300,20 +267,6 @@ router.get("/users", verifyAdmin, async (req, res) => {
               { $sort: { isAdmin: -1, createdAt: -1 } },
               { $skip: skip },
               { $limit: limit },
-              {
-                $lookup: {
-                  from: "usersettings",
-                  localField: "_id",
-                  foreignField: "userId",
-                  as: "settings",
-                },
-              },
-              {
-                $unwind: {
-                  path: "$settings",
-                  preserveNullAndEmptyArrays: true,
-                },
-              },
               ...projectAndFormatStages,
             ],
             totalCount: [{ $count: "total" }],
@@ -389,7 +342,6 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
     await UserAuth.findByIdAndDelete(userId, { session });
     await Promise.all([
       UserProfile.findOneAndDelete({ userId }, { session }),
-      UserSettings.findOneAndDelete({ userId }, { session }),
       Notification.deleteMany({ recipientId: userId }, { session }),
       Notification.updateMany(
         { $or: [{ readBy: userId }, { deletedBy: userId }] },
@@ -552,15 +504,15 @@ router.put("/users/:id/toggle-edit", verifyEditor, async (req, res) => {
     ]);
     if (!userAuth) return res.status(404).json({ message: "User not found." });
 
+    if (!isSuperAdminEmail(actorEmail)) {
+      return res.status(403).json({
+        message: "Only a super-admin can grant or revoke editor permissions.",
+      });
+    }
     if (isSuperAdminEmail(userAuth.email)) {
       return res
         .status(403)
         .json({ message: "Super-admin permissions cannot be modified." });
-    }
-    if (userAuth.canEdit && !isSuperAdminEmail(actorEmail)) {
-      return res.status(403).json({
-        message: "Only a super-admin can revoke another editor's permissions.",
-      });
     }
 
     if (!userAuth.isAdmin && !userAuth.canEdit) {
@@ -597,15 +549,15 @@ router.put("/users/:id/toggle-admin", verifyEditor, async (req, res) => {
     ]);
     if (!userAuth) return res.status(404).json({ message: "User not found." });
 
+    if (!isSuperAdminEmail(actorEmail)) {
+      return res.status(403).json({
+        message: "Only a super-admin can grant or revoke admin access.",
+      });
+    }
     if (isSuperAdminEmail(userAuth.email)) {
       return res
         .status(403)
         .json({ message: "Super-admin access cannot be revoked." });
-    }
-    if (userAuth.isAdmin && !isSuperAdminEmail(actorEmail)) {
-      return res.status(403).json({
-        message: "Only a super-admin can revoke another admin's access.",
-      });
     }
 
     userAuth.isAdmin = !userAuth.isAdmin;
@@ -672,159 +624,29 @@ router.put("/users/:id/verify", verifyEditor, async (req, res) => {
 });
 
 // ==========================================
-// 2. EVENT MANAGEMENT
+// 2. EVENT MANAGEMENT (Shared Controller)
 // ==========================================
-
 router.post(
   "/events",
   verifyEditor,
-  adminUpload.array("images", 5),
+  eventUpload.array("images", 5),
   sanitizeBody,
-  async (req, res) => {
-    const { error, value } = eventSchema.validate(req.body);
-    if (error) {
-      await cleanupUploadedFiles(req.files);
-      return res.status(400).json({ message: error.details[0].message });
-    }
-
-    try {
-      const { title, description, date, time, type, location, image } = value;
-
-      let imageUrls = [];
-      if (req.files && req.files.length > 0) {
-        imageUrls = req.files.map((file) => file.path);
-      } else if (image) {
-        imageUrls = [image];
-      }
-
-      const cleanDesc = (description || "").trim();
-      if (!cleanDesc && imageUrls.length === 0) {
-        await cleanupUploadedFiles(req.files);
-        return res.status(400).json({
-          message: "Please add a description or attach at least one image.",
-        });
-      }
-
-      const mainImage = imageUrls.length > 0 ? imageUrls[0] : "";
-
-      const newEvent = new Event({
-        title,
-        description: cleanDesc,
-        date: date ? new Date(date) : new Date(),
-        time: time || "",
-        type: type || "News",
-        image: mainImage,
-        images: imageUrls,
-        location: location || "",
-      });
-      await newEvent.save();
-
-      const notifBody = cleanDesc
-        ? cleanDesc.length > 60
-          ? `${cleanDesc.substring(0, 60)}...`
-          : cleanDesc
-        : "Tap to view details.";
-
-      sendBroadcastNotification(
-        title,
-        notifBody,
-        { route: "event_detail", id: newEvent._id.toString(), type: "event" },
-        mainImage,
-      ).catch((e) => console.error("Event broadcast failed:", e));
-
-      res.status(201).json({ message: "Event created!", event: newEvent });
-    } catch (err) {
-      await cleanupUploadedFiles(req.files);
-      console.error("Event Create Error:", err);
-      res.status(500).json({ message: err.message });
-    }
-  },
+  createEventHandler({ wrapEnvelope: true }),
 );
 
 router.put(
   "/events/:id",
   verifyEditor,
-  adminUpload.array("images", 5),
+  eventUpload.array("images", 5),
   sanitizeBody,
-  async (req, res) => {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      await cleanupUploadedFiles(req.files);
-      return res.status(400).json({ message: "Invalid event ID." });
-    }
-
-    const { error, value } = eventSchema.validate(req.body);
-    if (error) {
-      await cleanupUploadedFiles(req.files);
-      return res.status(400).json({ message: error.details[0].message });
-    }
-
-    try {
-      const updateData = {
-        title: value.title,
-        description: value.description,
-        ...(value.date ? { date: new Date(value.date) } : {}),
-        ...(value.time !== undefined ? { time: value.time } : {}),
-        ...(value.location !== undefined ? { location: value.location } : {}),
-        type: value.type,
-      };
-
-      const isReplacingImages =
-        (req.files && req.files.length > 0) || Boolean(value.image);
-      let previousDoc = null;
-      if (isReplacingImages) {
-        previousDoc = await Event.findById(req.params.id)
-          .select("image images")
-          .lean();
-      }
-
-      if (req.files && req.files.length > 0) {
-        updateData.images = req.files.map((file) => file.path);
-        updateData.image = updateData.images[0];
-      } else if (value.image) {
-        updateData.image = value.image;
-        updateData.images = [value.image];
-      }
-
-      const updatedEvent = await Event.findByIdAndUpdate(
-        req.params.id,
-        updateData,
-        { new: true, runValidators: true },
-      );
-      if (!updatedEvent) {
-        await cleanupUploadedFiles(req.files);
-        return res.status(404).json({ message: "Event not found." });
-      }
-      if (previousDoc) {
-        const nextUrls = new Set(updateData.images || []);
-        const staleDoc = {
-          image: nextUrls.has(previousDoc.image) ? "" : previousDoc.image,
-          images: (previousDoc.images || []).filter((u) => !nextUrls.has(u)),
-        };
-        cleanupContentImageUrls(staleDoc).catch(() => {});
-      }
-      res.json({ message: "Event updated!", event: updatedEvent });
-    } catch (err) {
-      await cleanupUploadedFiles(req.files);
-      res.status(500).json({ message: err.message });
-    }
-  },
+  updateEventHandler({ wrapEnvelope: true }),
 );
 
-router.delete("/events/:id", verifyEditor, async (req, res) => {
-  try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: "Invalid event ID." });
-    }
-    const deleted = await Event.findByIdAndDelete(req.params.id);
-    if (!deleted) {
-      return res.status(404).json({ message: "Event not found." });
-    }
-    cleanupContentImageUrls(deleted).catch(() => {});
-    res.json({ message: "Event deleted." });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+router.delete(
+  "/events/:id",
+  verifyEditor,
+  deleteEventHandler({ message: "Event deleted." }),
+);
 
 // ==========================================
 // 3. PROGRAMME MANAGEMENT

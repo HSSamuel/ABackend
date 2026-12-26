@@ -56,6 +56,7 @@ const messageSchema = new mongoose.Schema(
 );
 
 // Compound indexes for thread loading, unread badge counts, and cascade deletes
+messageSchema.index({ conversationId: 1, _id: -1 });
 messageSchema.index({ conversationId: 1, createdAt: -1 });
 messageSchema.index({ conversationId: 1, isRead: 1, sender: 1 });
 messageSchema.index({ sender: 1 });

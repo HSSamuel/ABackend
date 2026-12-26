@@ -33,6 +33,18 @@ const truncateText = (value, maxLen) => {
   return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
 };
 
+const toSafeHttpsUrl = (value) => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch (_) {
+    return null;
+  }
+};
+
 const stringifyDataPayload = (data = {}) => {
   const safeData = {};
   for (const [key, value] of Object.entries(data || {})) {
@@ -77,42 +89,31 @@ const sendBroadcastNotification = async (
 
     if (!isFirebaseReady()) return;
 
-    const usersWithTokens = await UserAuth.find({
-      isVerified: true,
-      fcmTokens: { $exists: true, $not: { $size: 0 } },
-    })
-      .select("_id +fcmTokens")
-      .lean();
-
-    if (usersWithTokens.length === 0) {
-      logger.warn("⚠️ No verified users found with FCM Tokens.");
-      return;
-    }
-
-    const tokenToUserId = new Map();
-    for (const user of usersWithTokens) {
-      for (const token of getUniqueTokens(user)) {
-        tokenToUserId.set(token, user._id.toString());
-      }
-    }
-
-    const allTokens = Array.from(tokenToUserId.keys());
-    if (allTokens.length === 0) return;
-
-    const safeImageUrl =
-      typeof imageUrl === "string" && imageUrl.startsWith("http")
-        ? imageUrl
-        : null;
+    const safeImageUrl = toSafeHttpsUrl(imageUrl);
     const safeData = stringifyDataPayload({
       ...data,
       image: safeImageUrl || "",
       click_action: "FLUTTER_NOTIFICATION_CLICK",
     });
 
+    const cursor = UserAuth.find({
+      isVerified: true,
+      "fcmTokens.0": { $exists: true },
+    })
+      .select("_id +fcmTokens")
+      .lean()
+      .cursor();
+
+    let chunkIndex = 0;
+    let totalTokensSent = 0;
+    let chunkTokenMap = new Map();
     const invalidByUser = new Map();
 
-    for (let i = 0; i < allTokens.length; i += FCM_MULTICAST_BATCH_SIZE) {
-      const chunk = allTokens.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+    const flushChunk = async () => {
+      const chunk = Array.from(chunkTokenMap.keys());
+      if (chunk.length === 0) return;
+
+      const currentIndex = chunkIndex++;
       const message = {
         notification: {
           title: safeTitle,
@@ -141,10 +142,11 @@ const sendBroadcastNotification = async (
 
       try {
         const response = await admin.messaging().sendEachForMulticast(message);
+        totalTokensSent += response.successCount || 0;
         response.responses.forEach((res, idx) => {
           if (!res.success && INVALID_TOKEN_ERRORS.includes(res.error?.code)) {
             const badToken = chunk[idx];
-            const uid = tokenToUserId.get(badToken);
+            const uid = chunkTokenMap.get(badToken);
             if (uid) {
               if (!invalidByUser.has(uid)) invalidByUser.set(uid, []);
               invalidByUser.get(uid).push(badToken);
@@ -152,8 +154,26 @@ const sendBroadcastNotification = async (
           }
         });
       } catch (sendError) {
-        logger.warn(`Broadcast chunk ${i} failed: ${sendError.message}`);
+        logger.warn(`Broadcast chunk ${currentIndex} failed: ${sendError.message}`);
       }
+
+      chunkTokenMap = new Map();
+    };
+
+    for await (const user of cursor) {
+      const uidStr = user._id.toString();
+      for (const token of getUniqueTokens(user)) {
+        chunkTokenMap.set(token, uidStr);
+        if (chunkTokenMap.size >= FCM_MULTICAST_BATCH_SIZE) {
+          await flushChunk();
+        }
+      }
+    }
+    await flushChunk();
+
+    if (chunkIndex === 0) {
+      logger.warn("⚠️ No verified users found with FCM Tokens.");
+      return;
     }
 
     if (invalidByUser.size > 0) {
@@ -163,6 +183,8 @@ const sendBroadcastNotification = async (
         ),
       );
     }
+
+    logger.info(`📢 Broadcast delivered to ${totalTokensSent} device(s).`);
   } catch (error) {
     logger.error(`❌ Broadcast Failed: ${error.message}`);
   }
@@ -351,20 +373,17 @@ const notifyPeersOfNewUser = async (newUserProfile) => {
     const { userId, fullName, yearOfAttendance, profilePicture } =
       newUserProfile || {};
 
-    if (
-      !userId ||
-      !yearOfAttendance ||
-      yearOfAttendance === "General" ||
-      yearOfAttendance === "Unknown"
-    ) {
+    const numericYear = Number(yearOfAttendance);
+    if (!userId || !Number.isInteger(numericYear) || numericYear < 1973) {
       return;
     }
 
     const peers = await UserProfile.find({
       userId: { $ne: userId },
-      yearOfAttendance: yearOfAttendance,
+      yearOfAttendance: numericYear,
     })
       .select("userId")
+      .limit(500)
       .lean();
 
     if (peers.length === 0) return;

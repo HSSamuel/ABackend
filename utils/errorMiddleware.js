@@ -31,9 +31,11 @@ const errorHandler = (err, req, res, next) => {
     isOperational = true;
   } else if (err.name === "ValidationError") {
     statusCode = 400;
-    message = Object.values(err.errors || {})
+    const details = Object.values(err.errors || {})
       .map((e) => e.message)
+      .filter(Boolean)
       .join(", ");
+    message = details || "Validation failed.";
     isOperational = true;
   } else if (err.code === 11000) {
     statusCode = 409;
@@ -62,9 +64,10 @@ const errorHandler = (err, req, res, next) => {
     logger.warn(logLine);
   }
 
-  const isProd = process.env.NODE_ENV === "production";
+  const hideInternalErrors =
+    process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test";
   const clientMessage =
-    isProd && statusCode >= 500 && !isOperational
+    hideInternalErrors && statusCode >= 500 && !isOperational
       ? "Something went wrong. Please try again later."
       : message;
 

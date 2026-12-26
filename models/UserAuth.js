@@ -24,6 +24,7 @@ const userAuthSchema = new mongoose.Schema(
     isVerified: { type: Boolean, default: true },
     isAdmin: { type: Boolean, default: false },
     canEdit: { type: Boolean, default: false },
+    hasSeenWelcome: { type: Boolean, default: false },
 
     provider: { type: String, default: "local", enum: ["local", "google"] },
 
@@ -68,5 +69,13 @@ userAuthSchema.pre("save", function () {
 userAuthSchema.index({ resetPasswordToken: 1 }, { sparse: true });
 userAuthSchema.index({ isVerified: 1 });
 userAuthSchema.index({ fcmTokens: 1 });
+userAuthSchema.index(
+  { isOnline: 1 },
+  { partialFilterExpression: { isOnline: true } },
+);
+userAuthSchema.index(
+  { isAdmin: 1 },
+  { partialFilterExpression: { isAdmin: true } },
+);
 
 module.exports = mongoose.model("UserAuth", userAuthSchema);
