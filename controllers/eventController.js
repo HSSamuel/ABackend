@@ -1,12 +1,101 @@
 const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 const Joi = require("joi");
 const multer = require("multer");
 const { CloudinaryStorage } = require("multer-storage-cloudinary");
 const Event = require("../models/Event");
+const UserAuth = require("../models/UserAuth");
+const UserProfile = require("../models/UserProfile");
 const AppError = require("../utils/AppError");
 const logger = require("../utils/logger");
+const { SHARE_CODE_REGEX } = require("../utils/shareCode");
 const { sendBroadcastNotification } = require("../utils/notificationHandler");
 const cloudinary = require("../config/cloudinary").cloudinary;
+
+const resolveOptionalUserId = (req) => {
+  if (req.user?._id) return req.user._id.toString();
+  const authHeader = req.header("Authorization");
+  const bearerToken =
+    authHeader && authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
+  const token = req.header("auth-token") || bearerToken;
+  if (!token || !process.env.JWT_SECRET) return null;
+
+  try {
+    const verified = jwt.verify(token, process.env.JWT_SECRET, {
+      algorithms: ["HS256"],
+    });
+    if (
+      verified?._id &&
+      mongoose.Types.ObjectId.isValid(verified._id) &&
+      verified.type !== "refresh"
+    ) {
+      return verified._id.toString();
+    }
+  } catch (_) {}
+  return null;
+};
+
+const enrichEventsWithAttendees = async (events, currentUserId = null) => {
+  if (!Array.isArray(events) || events.length === 0) return [];
+
+  const previewIdsByEvent = new Map();
+  const uniquePreviewIds = new Set();
+
+  for (const ev of events) {
+    const rawAttendees = Array.isArray(ev.attendees) ? ev.attendees : [];
+    // Show the 3 most recent RSVPs first
+    const recentIds = rawAttendees
+      .slice(-3)
+      .reverse()
+      .map((id) => id.toString());
+    previewIdsByEvent.set(ev._id.toString(), recentIds);
+    recentIds.forEach((id) => uniquePreviewIds.add(id));
+  }
+
+  const profileMap = {};
+  if (uniquePreviewIds.size > 0) {
+    const profiles = await UserProfile.find({
+      userId: { $in: Array.from(uniquePreviewIds) },
+    })
+      .select("userId fullName profilePicture")
+      .lean();
+    profiles.forEach((p) => {
+      profileMap[p.userId.toString()] = p;
+    });
+  }
+
+  return events.map((ev) => {
+    const rawAttendees = Array.isArray(ev.attendees) ? ev.attendees : [];
+    const { attendees: _omitRawAttendees, ...rest } = ev;
+    const isAttending = Boolean(
+      currentUserId &&
+        rawAttendees.some((id) => id.toString() === currentUserId),
+    );
+    const recentIds = previewIdsByEvent.get(ev._id.toString()) || [];
+    const attendeePreview = recentIds
+      .map((uid) => {
+        const p = profileMap[uid];
+        if (!p) return null;
+        return {
+          _id: p.userId,
+          userId: p.userId,
+          fullName: p.fullName || "Alumnus",
+          profilePicture: p.profilePicture || "",
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      ...rest,
+      id: ev._id,
+      attendeesCount: rawAttendees.length,
+      isAttending,
+      attendeePreview,
+    };
+  });
+};
 
 const ALLOWED_EVENT_MIMES = new Set([
   "image/jpeg",
@@ -97,33 +186,163 @@ const getEvents = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const skip = (page - 1) * limit;
+    const currentUserId = resolveOptionalUserId(req);
 
     const [events, total] = await Promise.all([
       Event.find().sort({ date: -1 }).skip(skip).limit(limit).lean(),
       Event.countDocuments(),
     ]);
 
+    const enrichedEvents = await enrichEventsWithAttendees(
+      events,
+      currentUserId,
+    );
+
     res.json({
-      events: events.map((e) => ({ ...e, id: e._id })),
+      events: enrichedEvents,
       total,
       page,
       pages: Math.ceil(total / limit),
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    logger.error(`Get Events Error: ${err.message}`);
+    res.status(500).json({ message: "Failed to load events." });
   }
 };
 
 const getEventById = async (req, res) => {
   try {
+    const rawId = String(req.params.id || "").trim();
+    const isObjectId = mongoose.Types.ObjectId.isValid(rawId);
+    const lowerId = rawId.toLowerCase();
+
+    if (!isObjectId && !SHARE_CODE_REGEX.test(lowerId)) {
+      return res.status(400).json({ message: "Invalid event ID" });
+    }
+    const event = await Event.findOne(
+      isObjectId
+        ? { $or: [{ shareCode: lowerId }, { _id: rawId }] }
+        : { shareCode: lowerId },
+    ).lean();
+    if (!event) return res.status(404).json({ message: "Event not found" });
+
+    const currentUserId = resolveOptionalUserId(req);
+    const [enriched] = await enrichEventsWithAttendees([event], currentUserId);
+    res.json({ data: enriched });
+  } catch (err) {
+    logger.error(`Get Event By ID Error: ${err.message}`);
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
+const toggleEventRsvp = async (req, res) => {
+  try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: "Invalid event ID" });
     }
-    const event = await Event.findById(req.params.id);
-    if (!event) return res.status(404).json({ message: "Event not found" });
-    res.json({ data: event });
+
+    const userId = req.user._id;
+    let updatedEvent = await Event.findOneAndUpdate(
+      { _id: req.params.id, attendees: { $ne: userId } },
+      { $addToSet: { attendees: userId } },
+      { returnDocument: "after" },
+    )
+      .select("_id attendees")
+      .lean();
+
+    let isAttending = true;
+
+    if (!updatedEvent) {
+      updatedEvent = await Event.findOneAndUpdate(
+        { _id: req.params.id, attendees: userId },
+        { $pull: { attendees: userId } },
+        { returnDocument: "after" },
+      )
+        .select("_id attendees")
+        .lean();
+      isAttending = false;
+    }
+
+    if (!updatedEvent) {
+      return res.status(404).json({ message: "Event not found" });
+    }
+
+    const [enriched] = await enrichEventsWithAttendees(
+      [updatedEvent],
+      userId.toString(),
+    );
+
+    res.json({
+      success: true,
+      isAttending,
+      attendeesCount: enriched.attendeesCount,
+      attendeePreview: enriched.attendeePreview,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error" });
+    logger.error(`Event RSVP Error: ${err.message}`);
+    res.status(500).json({ message: "Failed to update RSVP." });
+  }
+};
+
+const getEventAttendees = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: "Invalid event ID" });
+    }
+
+    const event = await Event.findById(req.params.id)
+      .select("attendees")
+      .lean();
+    if (!event) {
+      return res.status(404).json({ message: "Event not found" });
+    }
+
+    const attendeeIds = Array.isArray(event.attendees)
+      ? event.attendees.slice().reverse()
+      : [];
+
+    if (attendeeIds.length === 0) {
+      return res.json({ success: true, data: [], total: 0 });
+    }
+
+    const [profiles, auths] = await Promise.all([
+      UserProfile.find({ userId: { $in: attendeeIds } })
+        .select(
+          "userId fullName profilePicture jobTitle organization yearOfAttendance",
+        )
+        .lean(),
+      UserAuth.find({ _id: { $in: attendeeIds } })
+        .select("isOnline")
+        .lean(),
+    ]);
+
+    const profileMap = {};
+    profiles.forEach((p) => {
+      profileMap[p.userId.toString()] = p;
+    });
+
+    const authMap = {};
+    auths.forEach((a) => {
+      authMap[a._id.toString()] = a;
+    });
+
+    const enriched = attendeeIds
+      .map((id) => {
+        const uidStr = id.toString();
+        const p = profileMap[uidStr];
+        if (!p) return null;
+        return {
+          ...p,
+          _id: p.userId,
+          isOnline: Boolean(authMap[uidStr]?.isOnline),
+        };
+      })
+      .filter(Boolean);
+
+    res.json({ success: true, data: enriched, total: enriched.length });
+  } catch (err) {
+    logger.error(`Event Attendees Error: ${err.message}`);
+    res.status(500).json({ message: "Failed to load attendees." });
   }
 };
 
@@ -307,6 +526,8 @@ module.exports = {
   eventUpload,
   getEvents,
   getEventById,
+  toggleEventRsvp,
+  getEventAttendees,
   createEventHandler,
   updateEventHandler,
   deleteEventHandler,

@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const verifyToken = require("./verifyToken");
+const { SHARE_CODE_REGEX } = require("../utils/shareCode");
 
 // =========================================================
 // 🔒 HELPER: REGEX SANITIZER (PREVENTS ReDoS ATTACKS)
@@ -40,7 +41,7 @@ const attachMutualConnections = async (
     $or: myOr,
   })
     .select(
-      "userId fullName profilePicture jobTitle organization yearOfAttendance programmeTitle",
+      "userId shareCode fullName profilePicture jobTitle organization yearOfAttendance programmeTitle",
     )
     .limit(500)
     .lean();
@@ -65,6 +66,7 @@ const attachMutualConnections = async (
     const summary = {
       _id: peer.userId,
       userId: peer.userId,
+      shareCode: peer.shareCode,
       fullName: peer.fullName,
       profilePicture: peer.profilePicture,
       jobTitle: peer.jobTitle,
@@ -183,6 +185,7 @@ router.get("/", verifyToken, async (req, res) => {
         $project: {
           _id: "$userId",
           userId: 1,
+          shareCode: 1,
           fullName: 1,
           profilePicture: 1,
           programmeTitle: 1,
@@ -299,6 +302,7 @@ router.get("/smart-matches", verifyToken, async (req, res) => {
         $project: {
           _id: "$userId",
           userId: 1,
+          shareCode: 1,
           fullName: 1,
           jobTitle: 1,
           organization: 1,
@@ -378,6 +382,7 @@ router.get("/recommendations", verifyToken, async (req, res) => {
         $project: {
           _id: "$userId",
           userId: 1,
+          shareCode: 1,
           fullName: 1,
           profilePicture: 1,
           jobTitle: 1,
@@ -481,18 +486,29 @@ router.get("/celebrations", verifyToken, async (req, res) => {
 // =========================================================
 router.get("/:userId", verifyToken, async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.userId)) {
+    const rawParam = String(req.params.userId || "").trim();
+    const isObjectId = mongoose.Types.ObjectId.isValid(rawParam);
+    const lowerParam = rawParam.toLowerCase();
+
+    if (!isObjectId && !SHARE_CODE_REGEX.test(lowerParam)) {
       return res.status(400).json({ message: "Invalid user ID" });
     }
 
-    const [auth, profile] = await Promise.all([
-      UserAuth.findById(req.params.userId)
-        .select("email isOnline lastSeen isVerified")
-        .lean(),
-      UserProfile.findOne({ userId: req.params.userId }).lean(),
-    ]);
+    const profile = await UserProfile.findOne(
+      isObjectId
+        ? { $or: [{ shareCode: lowerParam }, { userId: rawParam }] }
+        : { shareCode: lowerParam },
+    ).lean();
 
-    if (!profile || !auth || auth.isVerified === false)
+    if (!profile) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const auth = await UserAuth.findById(profile.userId)
+      .select("email isOnline lastSeen isVerified")
+      .lean();
+
+    if (!auth || auth.isVerified === false)
       return res.status(404).json({ message: "User not found" });
 
     const { _id: _profileId, ...profileObj } = profile;

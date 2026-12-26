@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { generateSlugCode } = require("../utils/shareCode");
 
 const programmeSchema = new mongoose.Schema({
   title: {
@@ -40,13 +41,32 @@ const programmeSchema = new mongoose.Schema({
     type: [String],
     default: [],
   },
+  shareCode: {
+    type: String,
+    trim: true,
+    lowercase: true,
+    maxlength: 64,
+  },
   createdAt: {
     type: Date,
     default: Date.now,
   },
 });
 
+programmeSchema.pre("save", function () {
+  if (!this.shareCode) {
+    this.shareCode = generateSlugCode(this.title, 4, 28);
+  }
+});
+
 programmeSchema.index({ createdAt: -1 });
 programmeSchema.index({ title: 1 });
+programmeSchema.index(
+  { shareCode: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { shareCode: { $type: "string", $gt: "" } },
+  },
+);
 
 module.exports = mongoose.model("Programme", programmeSchema);

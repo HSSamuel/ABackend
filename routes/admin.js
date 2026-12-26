@@ -17,6 +17,7 @@ const UpdatePost = require("../models/UpdatePost");
 const Joi = require("joi");
 const AppError = require("../utils/AppError");
 const { sanitizeBody } = require("../utils/sanitize");
+const { SHARE_CODE_REGEX } = require("../utils/shareCode");
 const verifyToken = require("./verifyToken");
 const {
   verifyAdmin: checkAdmin,
@@ -375,6 +376,11 @@ router.delete("/users/:id", verifyEditor, async (req, res) => {
         { session },
       ),
       GroupFile.deleteMany({ uploader: userId }, { session }),
+      Event.updateMany(
+        { attendees: userId },
+        { $pull: { attendees: userId } },
+        { session },
+      ),
     ]);
 
     // Refresh lastMessage previews for conversations affected by purged messages
@@ -664,15 +670,23 @@ router.get("/programmes", async (req, res) => {
 
 router.get("/programmes/:id", async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    const rawId = String(req.params.id || "").trim();
+    const isObjectId = mongoose.Types.ObjectId.isValid(rawId);
+    const lowerId = rawId.toLowerCase();
+
+    if (!isObjectId && !SHARE_CODE_REGEX.test(lowerId)) {
       return res.status(400).json({ message: "Invalid programme ID." });
     }
-    const programme = await Programme.findById(req.params.id);
+    const programme = await Programme.findOne(
+      isObjectId
+        ? { $or: [{ shareCode: lowerId }, { _id: rawId }] }
+        : { shareCode: lowerId },
+    );
     if (!programme)
       return res.status(404).json({ message: "Programme not found" });
     res.json({ data: programme });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Failed to load programme." });
   }
 });
 

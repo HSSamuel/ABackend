@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { generateSlugCode } = require("../utils/shareCode");
 
 const userProfileSchema = new mongoose.Schema(
   {
@@ -53,9 +54,23 @@ const userProfileSchema = new mongoose.Schema(
         message: "Year of attendance must be a valid integer year.",
       },
     },
+
+    // Public non-enumerable profile slug (hides UserAuth._id in shared links)
+    shareCode: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      maxlength: 64,
+    },
   },
   { timestamps: true },
 );
+
+userProfileSchema.pre("save", function () {
+  if (!this.shareCode) {
+    this.shareCode = generateSlugCode(this.fullName, 4, 24);
+  }
+});
 
 userProfileSchema.index({
   fullName: "text",
@@ -66,5 +81,12 @@ userProfileSchema.index({
 userProfileSchema.index({ yearOfAttendance: -1 });
 userProfileSchema.index({ programmeTitle: 1 });
 userProfileSchema.index({ skills: 1 });
+userProfileSchema.index(
+  { shareCode: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { shareCode: { $type: "string", $gt: "" } },
+  },
+);
 
 module.exports = mongoose.model("UserProfile", userProfileSchema);

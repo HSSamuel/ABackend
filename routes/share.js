@@ -6,8 +6,16 @@ const UpdatePost = require("../models/UpdatePost");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
 const logger = require("../utils/logger");
+const { SHARE_CODE_REGEX } = require("../utils/shareCode");
 
 const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+const buildShareFilter = (rawId, idField = "_id") => {
+  const lower = rawId.toLowerCase();
+  return OBJECT_ID_REGEX.test(rawId)
+    ? { $or: [{ shareCode: lower }, { [idField]: rawId }] }
+    : { shareCode: lower };
+};
 const PLAY_STORE_URL =
   "https://play.google.com/store/apps/details?id=com.ascon.app";
 
@@ -285,19 +293,23 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
     );
   };
 
-  if (!OBJECT_ID_REGEX.test(id)) {
+  const isObjectId = OBJECT_ID_REGEX.test(id);
+  const lowerId = id.toLowerCase();
+  if (!isObjectId && !SHARE_CODE_REGEX.test(lowerId)) {
     return sendFallback(404);
   }
 
   try {
-    const shareUrl = `${clientUrl}/share/${type}/${id}`;
-
     if (type === "event") {
-      const event = await Event.findById(id)
-        .select("title description date time location type image images")
+      const event = await Event.findOne(buildShareFilter(id, "_id"))
+        .select(
+          "title description date time location type image images shareCode",
+        )
         .lean();
       if (!event) return sendFallback(404);
 
+      const publicId = event.shareCode || event._id.toString();
+      const shareUrl = `${clientUrl}/share/event/${publicId}`;
       const rawImg =
         (Array.isArray(event.images) && event.images[0]) || event.image || "";
       const { url: ogImg, mimeType: ogMime } = toOgImageUrl(rawImg, {
@@ -333,18 +345,22 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
           imageHeight: 630,
           twitterCard: "summary_large_image",
           shareUrl,
-          appPath: `/events/${id}`,
+          appPath: `/events/${publicId}`,
           badge: event.type || "Event",
         }),
       );
     }
 
     if (type === "programme") {
-      const prog = await Programme.findById(id)
-        .select("title description duration fee location image images")
+      const prog = await Programme.findOne(buildShareFilter(id, "_id"))
+        .select(
+          "title description duration fee location image images shareCode",
+        )
         .lean();
       if (!prog) return sendFallback(404);
 
+      const publicId = prog.shareCode || prog._id.toString();
+      const shareUrl = `${clientUrl}/share/programme/${publicId}`;
       const rawImg =
         (Array.isArray(prog.images) && prog.images[0]) || prog.image || "";
       const { url: ogImg, mimeType: ogMime } = toOgImageUrl(rawImg, {
@@ -370,17 +386,23 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
           imageHeight: 630,
           twitterCard: "summary_large_image",
           shareUrl,
-          appPath: `/programmes/${id}`,
+          appPath: `/programmes/${publicId}`,
           badge: "Programme",
         }),
       );
     }
 
     if (type === "post") {
-      const post = await UpdatePost.findOne({ _id: id, isBlocked: false })
-        .select("authorId text mediaUrl mediaUrls")
+      const post = await UpdatePost.findOne({
+        ...buildShareFilter(id, "_id"),
+        isBlocked: false,
+      })
+        .select("authorId text mediaUrl mediaUrls shareCode")
         .lean();
       if (!post) return sendFallback(404);
+
+      const publicId = post.shareCode || post._id.toString();
+      const shareUrl = `${clientUrl}/share/post/${publicId}`;
 
       const author = await UserProfile.findOne({ userId: post.authorId })
         .select("fullName jobTitle organization profilePicture")
@@ -424,18 +446,26 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
     }
 
     if (type === "alumni") {
-      const [auth, profile] = await Promise.all([
-        UserAuth.findById(id).select("isVerified").lean(),
-        UserProfile.findOne({ userId: id })
-          .select(
-            "fullName jobTitle organization programmeTitle customProgramme yearOfAttendance bio profilePicture",
-          )
-          .lean(),
-      ]);
+      const profile = await UserProfile.findOne(buildShareFilter(id, "userId"))
+        .select(
+          "userId shareCode fullName jobTitle organization programmeTitle customProgramme yearOfAttendance bio profilePicture",
+        )
+        .lean();
 
-      if (!auth || auth.isVerified === false || !profile) {
+      if (!profile) {
         return sendFallback(404);
       }
+
+      const auth = await UserAuth.findById(profile.userId)
+        .select("isVerified")
+        .lean();
+
+      if (!auth || auth.isVerified === false) {
+        return sendFallback(404);
+      }
+
+      const publicId = profile.shareCode || profile.userId.toString();
+      const shareUrl = `${clientUrl}/share/alumni/${publicId}`;
 
       const fullName = profile.fullName || "ASCON Alumnus";
       const org = (profile.organization || "").trim();
@@ -470,7 +500,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
           imageHeight: isDefault ? 630 : 400,
           twitterCard: isDefault ? "summary_large_image" : "summary",
           shareUrl,
-          appPath: `/alumni/${id}`,
+          appPath: `/alumni/${publicId}`,
           badge: cohort || "Alumni Profile",
           squarePreview: !isDefault,
         }),

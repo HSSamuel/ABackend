@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { generateShortCode } = require("../utils/shareCode");
 
 // Schema for Comments inside a Post
 const commentSchema = new mongoose.Schema(
@@ -36,13 +37,32 @@ const updatePostSchema = new mongoose.Schema(
     comments: [commentSchema],
 
     isBlocked: { type: Boolean, default: false },
+    shareCode: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      maxlength: 32,
+    },
   },
   {
     timestamps: true,
   },
 );
 
+updatePostSchema.pre("save", function () {
+  if (!this.shareCode) {
+    this.shareCode = generateShortCode(8);
+  }
+});
+
 updatePostSchema.index({ isBlocked: 1, createdAt: -1 });
 updatePostSchema.index({ authorId: 1, createdAt: -1 });
+updatePostSchema.index(
+  { shareCode: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { shareCode: { $type: "string", $gt: "" } },
+  },
+);
 
 module.exports = mongoose.model("UpdatePost", updatePostSchema);

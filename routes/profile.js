@@ -10,6 +10,7 @@ const Message = require("../models/Message");
 const Notification = require("../models/Notification");
 const UpdatePost = require("../models/UpdatePost");
 const CallLog = require("../models/CallLog");
+const Event = require("../models/Event");
 const verifyToken = require("./verifyToken");
 const upload = require("../config/cloudinary");
 const { notifyPeersOfNewUser } = require("../utils/notificationHandler");
@@ -445,6 +446,11 @@ router.delete("/me", verifyToken, async (req, res) => {
         { session },
       ),
       GroupFile.deleteMany({ uploader: userId }, { session }),
+      Event.updateMany(
+        { attendees: userId },
+        { $pull: { attendees: userId } },
+        { session },
+      ),
     ]);
 
     for (const conv of affectedConvs || []) {
