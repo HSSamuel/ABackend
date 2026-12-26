@@ -244,7 +244,7 @@ router.get("/unread-status", verify, async (req, res) => {
 router.get("/", verify, async (req, res) => {
   try {
     const userIdStr = req.user._id.toString();
-    const [chats, currentAuth] = await Promise.all([
+    const [rawChats, currentAuth] = await Promise.all([
       Conversation.find({
         participants: { $in: [req.user._id] },
         deletedFor: { $ne: req.user._id },
@@ -258,6 +258,26 @@ router.get("/", verify, async (req, res) => {
         .lean(),
       UserAuth.findById(req.user._id).select("createdAt").lean(),
     ]);
+
+    // Deduplicate legacy 1-on-1 DMs by peer ID (keeping newest) and exclude self-only chats
+    const seenDmPeers = new Set();
+    const chats = [];
+    for (const chat of rawChats) {
+      if (chat.isGroup) {
+        chats.push(chat);
+        continue;
+      }
+      const participantIds = (chat.participants || []).map((p) => p.toString());
+      const otherIds = participantIds.filter((id) => id !== userIdStr);
+      if (participantIds.length >= 2 && otherIds.length === 0) {
+        continue;
+      }
+      if (otherIds.length === 1) {
+        if (seenDmPeers.has(otherIds[0])) continue;
+        seenDmPeers.add(otherIds[0]);
+      }
+      chats.push(chat);
+    }
 
     const accountCreatedAt = currentAuth?.createdAt
       ? new Date(currentAuth.createdAt)
@@ -488,10 +508,17 @@ router.post("/start", verify, async (req, res) => {
             participants: { $all: [req.user._id, receiverId], $size: 2 },
           },
         ],
-      });
+      }).sort({ lastMessageAt: -1 });
 
       if (!chat) {
         return res.status(200).json({ success: true, data: null });
+      }
+
+      if (!chat.dmKey) {
+        Conversation.updateOne(
+          { _id: chat._id, dmKey: { $exists: false } },
+          { $set: { dmKey } },
+        ).catch(() => {});
       }
     }
 
@@ -804,7 +831,14 @@ router.post(
               participants: { $all: [req.user._id, recipientId], $size: 2 },
             },
           ],
-        });
+        }).sort({ lastMessageAt: -1 });
+
+        if (conversation && !conversation.dmKey) {
+          Conversation.updateOne(
+            { _id: conversation._id, dmKey: { $exists: false } },
+            { $set: { dmKey } },
+          ).catch(() => {});
+        }
 
         if (!conversation) {
           try {

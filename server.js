@@ -173,6 +173,7 @@ app.get("/health", (req, res) => {
   });
 });
 
+app.use("/share", require("./routes/share"));
 app.use("/api/", apiLimiter);
 app.use("/api/auth", require("./routes/auth"));
 app.use("/api/directory", require("./routes/directory"));
