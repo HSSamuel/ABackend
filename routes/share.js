@@ -5,6 +5,7 @@ const Programme = require("../models/Programme");
 const UpdatePost = require("../models/UpdatePost");
 const UserAuth = require("../models/UserAuth");
 const UserProfile = require("../models/UserProfile");
+const logger = require("../utils/logger");
 
 const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
 const PLAY_STORE_URL =
@@ -60,11 +61,28 @@ const isMeaningful = (val) => {
   ].includes(lower);
 };
 
+const inferImageMime = (url) => {
+  const clean = String(url ?? "").split(/[?#]/)[0].toLowerCase();
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".gif")) return "image/gif";
+  return "image/jpeg";
+};
+
 const toOgImageUrl = (rawUrl, { square = false } = {}) => {
   const fallback = `${getClientUrl()}/social-logo.png`;
-  if (typeof rawUrl !== "string") return { url: fallback, isDefault: true };
+  if (typeof rawUrl !== "string") {
+    return { url: fallback, mimeType: "image/png", isDefault: true };
+  }
   const trimmed = rawUrl.trim();
-  if (!trimmed.startsWith("https://")) return { url: fallback, isDefault: true };
+  const lower = trimmed.toLowerCase();
+  if (
+    !trimmed.startsWith("https://") ||
+    lower.includes("default-user") ||
+    lower.includes("profile/picture")
+  ) {
+    return { url: fallback, mimeType: "image/png", isDefault: true };
+  }
 
   // Optimize Cloudinary assets for WhatsApp/LinkedIn (<300 KB JPEG, exact OG aspect)
   if (
@@ -76,17 +94,19 @@ const toOgImageUrl = (rawUrl, { square = false } = {}) => {
       : "c_fill,w_1200,h_630,g_auto,q_auto,f_jpg";
     return {
       url: trimmed.replace("/image/upload/", `/image/upload/${transform}/`),
+      mimeType: "image/jpeg",
       isDefault: false,
     };
   }
 
-  return { url: trimmed, isDefault: false };
+  return { url: trimmed, mimeType: inferImageMime(trimmed), isDefault: false };
 };
 
 const renderShareHtml = ({
   title,
   description,
   imageUrl,
+  imageType = "image/jpeg",
   imageWidth,
   imageHeight,
   twitterCard,
@@ -98,6 +118,7 @@ const renderShareHtml = ({
   const safeTitle = escapeHtml(title);
   const safeDesc = escapeHtml(description);
   const safeImg = escapeHtml(imageUrl);
+  const safeImgType = escapeHtml(imageType);
   const safeShareUrl = escapeHtml(shareUrl);
   const safeAppUrl = escapeHtml(`${getClientUrl()}${appPath}`);
   const safeBadge = escapeHtml(badge);
@@ -118,7 +139,7 @@ const renderShareHtml = ({
   <meta property="og:description" content="${safeDesc}" />
   <meta property="og:image" content="${safeImg}" />
   <meta property="og:image:secure_url" content="${safeImg}" />
-  <meta property="og:image:type" content="image/jpeg" />
+  <meta property="og:image:type" content="${safeImgType}" />
   <meta property="og:image:width" content="${imageWidth}" />
   <meta property="og:image:height" content="${imageHeight}" />
 
@@ -244,15 +265,16 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
     "Content-Security-Policy",
     "default-src 'none'; img-src 'self' https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   );
-  res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300");
 
-  const sendFallback = (status = 404) =>
-    res.status(status).type("html").send(
+  const sendFallback = (status = 404) => {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(status).type("html").send(
       renderShareHtml({
         title: "ASCON Alumni Network",
         description:
           "Connect, network, and stay updated with the Administrative Staff College of Nigeria (ASCON) Alumni community.",
         imageUrl: fallbackImg,
+        imageType: "image/png",
         imageWidth: 1200,
         imageHeight: 630,
         twitterCard: "summary_large_image",
@@ -261,6 +283,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
         badge: "ASCON Alumni",
       }),
     );
+  };
 
   if (!OBJECT_ID_REGEX.test(id)) {
     return sendFallback(404);
@@ -277,15 +300,19 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
 
       const rawImg =
         (Array.isArray(event.images) && event.images[0]) || event.image || "";
-      const { url: ogImg } = toOgImageUrl(rawImg, { square: false });
-      const dateStr = event.date
-        ? new Date(event.date).toLocaleDateString("en-NG", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-            timeZone: "Africa/Lagos",
-          })
-        : "";
+      const { url: ogImg, mimeType: ogMime } = toOgImageUrl(rawImg, {
+        square: false,
+      });
+      const parsedDate = event.date ? new Date(event.date) : null;
+      const dateStr =
+        parsedDate && !Number.isNaN(parsedDate.getTime())
+          ? parsedDate.toLocaleDateString("en-NG", {
+              day: "numeric",
+              month: "short",
+              year: "numeric",
+              timeZone: "Africa/Lagos",
+            })
+          : "";
       const metaPrefix = [dateStr, event.time, event.location]
         .filter(isMeaningful)
         .join(" • ");
@@ -293,6 +320,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
         .filter(Boolean)
         .join(" — ");
 
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300");
       return res.status(200).type("html").send(
         renderShareHtml({
           title: `${event.title} | ASCON Alumni`,
@@ -300,6 +328,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
             truncate(descSource) ||
             "View full event details on ASCON Alumni Connect.",
           imageUrl: ogImg,
+          imageType: ogMime,
           imageWidth: 1200,
           imageHeight: 630,
           twitterCard: "summary_large_image",
@@ -318,7 +347,9 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
 
       const rawImg =
         (Array.isArray(prog.images) && prog.images[0]) || prog.image || "";
-      const { url: ogImg } = toOgImageUrl(rawImg, { square: false });
+      const { url: ogImg, mimeType: ogMime } = toOgImageUrl(rawImg, {
+        square: false,
+      });
       const metaPrefix = [prog.duration, prog.fee, prog.location]
         .filter(isMeaningful)
         .join(" • ");
@@ -326,6 +357,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
         .filter(Boolean)
         .join(" — ");
 
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300");
       return res.status(200).type("html").send(
         renderShareHtml({
           title: `${prog.title} | ASCON Programme`,
@@ -333,6 +365,7 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
             truncate(descSource) ||
             "Explore this ASCON training programme on ASCON Alumni Connect.",
           imageUrl: ogImg,
+          imageType: ogMime,
           imageWidth: 1200,
           imageHeight: 630,
           twitterCard: "summary_large_image",
@@ -362,11 +395,13 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
         post.mediaUrl ||
         "";
       const hasPostImage = Boolean(postImg && postImg.startsWith("https://"));
-      const { url: ogImg } = toOgImageUrl(
+      const { url: ogImg, mimeType: ogMime, isDefault } = toOgImageUrl(
         hasPostImage ? postImg : author?.profilePicture || "",
         { square: !hasPostImage },
       );
+      const useSquare = !hasPostImage && !isDefault;
 
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300");
       return res.status(200).type("html").send(
         renderShareHtml({
           title: authorRole
@@ -376,13 +411,14 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
             truncate(post.text) ||
             `${authorName} shared an update on ASCON Alumni Connect.`,
           imageUrl: ogImg,
-          imageWidth: hasPostImage ? 1200 : 400,
-          imageHeight: hasPostImage ? 630 : 400,
-          twitterCard: hasPostImage ? "summary_large_image" : "summary",
+          imageType: ogMime,
+          imageWidth: useSquare ? 400 : 1200,
+          imageHeight: useSquare ? 400 : 630,
+          twitterCard: useSquare ? "summary" : "summary_large_image",
           shareUrl,
           appPath: "/updates",
           badge: "Community Update",
-          squarePreview: !hasPostImage,
+          squarePreview: useSquare,
         }),
       );
     }
@@ -414,10 +450,12 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
       const headline = [job, org].filter(Boolean).join(" at ");
       const summaryParts = [headline, prog, cohort, profile.bio].filter(Boolean);
 
-      const { url: ogImg } = toOgImageUrl(profile.profilePicture || "", {
-        square: true,
-      });
+      const { url: ogImg, mimeType: ogMime, isDefault } = toOgImageUrl(
+        profile.profilePicture || "",
+        { square: true },
+      );
 
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=300");
       return res.status(200).type("html").send(
         renderShareHtml({
           title: org
@@ -427,19 +465,21 @@ router.get("/:type/:id", shareLimiter, async (req, res) => {
             truncate(summaryParts.join(" • ")) ||
             `Connect with ${fullName} on ASCON Alumni Connect.`,
           imageUrl: ogImg,
-          imageWidth: 400,
-          imageHeight: 400,
-          twitterCard: "summary",
+          imageType: ogMime,
+          imageWidth: isDefault ? 1200 : 400,
+          imageHeight: isDefault ? 630 : 400,
+          twitterCard: isDefault ? "summary_large_image" : "summary",
           shareUrl,
           appPath: `/alumni/${id}`,
           badge: cohort || "Alumni Profile",
-          squarePreview: true,
+          squarePreview: !isDefault,
         }),
       );
     }
 
     return sendFallback(404);
-  } catch (_) {
+  } catch (err) {
+    logger.error(`Share Route Error (${type}/${id}): ${err.message}`);
     return sendFallback(500);
   }
 });
